@@ -26,6 +26,9 @@ param monitoringSubscriptionIds array = []
 @description('Optional Log Analytics workspaces used by Azure Local Insights, with workspace_id and resource_id properties.')
 param logAnalyticsWorkspaces array = []
 
+@description('ARM resource ID of the approved Log Analytics workspace for Container Apps diagnostics.')
+param containerAppsLogAnalyticsWorkspaceResourceId string
+
 @description('Scheduled collection interval. Azure Local Metrics are sampled on the platform cadence.')
 @minValue(1)
 @maxValue(60)
@@ -68,6 +71,10 @@ var baseEnv = [
   {
     name: 'BUILD_TIMESTAMP'
     value: buildTimestamp
+  }
+  {
+    name: 'AZURE_CLIENT_ID'
+    value: appIdentity.properties.clientId
   }
   {
     name: 'AZURE_TABLE_ENDPOINT'
@@ -291,12 +298,32 @@ resource managedEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   location: location
   properties: {
     appLogsConfiguration: {
-      destination: 'none'
+      destination: 'azure-monitor'
     }
     zoneRedundant: false
   }
   tags: {
     application: 'azure-local-operations-monitor'
+  }
+}
+
+resource managedEnvironmentDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: '${environmentName}-diagnostics'
+  scope: managedEnvironment
+  properties: {
+    workspaceId: containerAppsLogAnalyticsWorkspaceResourceId
+    logs: [
+      {
+        categoryGroup: 'allLogs'
+        enabled: true
+      }
+    ]
+    metrics: [
+      {
+        category: 'AllMetrics'
+        enabled: true
+      }
+    ]
   }
 }
 
