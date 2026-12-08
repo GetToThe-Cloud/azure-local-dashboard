@@ -3,6 +3,7 @@ WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend/ ./
+COPY ARCHITECTURE.md CHANGELOG.md DEPLOYMENT.md /src/
 RUN npm run build
 
 FROM python:3.12-slim AS runtime

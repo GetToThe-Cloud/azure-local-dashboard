@@ -19,6 +19,8 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Changed
 
+- Container Apps environment logs and metrics route through Azure Monitor diagnostic settings to the approved Log Analytics workspace.
+- Container Apps receives the user-assigned managed identity client ID so Azure SDK credentials can select it at startup.
 - Cluster-level metric summaries no longer select arbitrary node/VM dimension values.
 - Dashboard collection failures are filtered by cluster authorization.
 - Update availability aggregates remain unknown when any accessible cluster lacks a known update state.

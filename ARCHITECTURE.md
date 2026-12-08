@@ -70,7 +70,7 @@ Without a configured workspace and recent Insights rows, health, node inventory,
 
 ## Identity and authorization
 
-- The Container App and collector job use a user-assigned managed identity.
+- The Container App and collector job use a user-assigned managed identity. Bicep injects its client ID as `AZURE_CLIENT_ID`, allowing `DefaultAzureCredential` to select that identity in Azure Container Apps.
 - Bicep grants Blob Data Contributor, Table Data Contributor, and ACR Pull at their respective resource scopes. Optional subscription-level Reader assignments are generated for the monitored subscriptions.
 - For each explicitly configured Log Analytics workspace, Bicep assigns the managed identity the built-in Log Analytics Reader role at that workspace only. The deployment identity must be allowed to create role assignments at each workspace scope; workspace access-control mode and query permissions still require validation in Azure.
 - The interactive event API uses the same workspace-scoped identity and filters `_ResourceId` against only the clusters the authenticated user may access. It returns event message and raw properties for authorized cluster events; protect workspace and dashboard access accordingly.

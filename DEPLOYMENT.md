@@ -16,6 +16,7 @@ From the repository root:
   -SubscriptionId '<deployment-subscription-id>' `
   -ResourceGroupName 'rg-azure-local-ops' `
   -Location 'eastus' `
+  -ContainerAppsLogAnalyticsWorkspaceResourceId '/subscriptions/<workspace-subscription-id>/resourceGroups/<workspace-resource-group>/providers/Microsoft.OperationalInsights/workspaces/<workspace-name>' `
   -MonitoringSubscriptionIds @('<cluster-subscription-id>') `
   -LogAnalyticsWorkspaceIds @('<workspace-guid>') `
   -LogAnalyticsWorkspaceResourceIds @('/subscriptions/<workspace-subscription-id>/resourceGroups/<workspace-resource-group>/providers/Microsoft.OperationalInsights/workspaces/<workspace-name>') `
@@ -33,6 +34,8 @@ The script deterministically names ACR and Storage from the subscription, resour
 4. Uses a random, one-time bootstrap token to create the initial Platform Admin over HTTPS, then redeploys without that token.
 5. Prints the application URL and job name.
 
+The Container Apps environment sends console/system logs and metrics through Azure Monitor diagnostic settings to the workspace supplied by `-ContainerAppsLogAnalyticsWorkspaceResourceId`. Use the approved workspace; its existing daily ingestion cap remains managed by the landing zone. This platform logging destination is separate from the optional `LogAnalyticsWorkspaceIds` and `LogAnalyticsWorkspaceResourceIds` parameters below, which configure application queries against Azure Local Insights workspaces.
+
 Subsequent runs check the existing app's explicit bootstrap-initialized state, do not reset existing users, and ensure the one-time token is absent. Resource names are stable for the same deployment inputs. Target subscription role assignments are optional by supplying `-MonitoringSubscriptionIds`; every target scope must allow role assignment by the deployment identity.
 
 The optional workspace parameters enable read-only Azure Local Insights collection and the on-demand `/api/events` endpoint. Configure Insights and its DCR for each cluster before adding a workspace; this deployment does not install agents or create DCRs. Each configured workspace receives a workspace-scoped Log Analytics Reader assignment for the app identity. The deployment identity must be permitted to create that assignment, including in cross-subscription workspace scopes. Event queries use the workspace's retention and ingestion delay; event history is not copied into Blob Storage. Omit both parameters to leave Insights and event queries unconfigured.
@@ -44,7 +47,7 @@ The infrastructure-only deployment mode is also available by omitting `applicati
 The root `Dockerfile` builds the Vite frontend and installs the FastAPI backend in a Python 3.12 slim image. The runtime user is non-root and serves the compiled UI and `/api` from the same origin. Container App settings include:
 
 - `APP_ENV=production`, `APP_VERSION`, `GIT_SHA`, and `BUILD_TIMESTAMP`.
-- Managed-identity Azure Table and Blob endpoints.
+- `AZURE_CLIENT_ID` for selecting the assigned user-managed identity, plus its Azure Table and Blob endpoints.
 - `AZURE_SUBSCRIPTIONS`, `COLLECTION_INTERVAL_MINUTES`, `UPDATE_COLLECTION_INTERVAL_HOURS`, and `RETENTION_DAYS`.
 - Optional `LOG_ANALYTICS_WORKSPACES`, a JSON array with `workspace_id` and `resource_id` for each Insights-enabled workspace.
 - A one-time `BOOTSTRAP_ADMIN_TOKEN` only during initial setup.
@@ -63,6 +66,7 @@ Add these repository/environment variables:
 - `AZURE_RESOURCE_GROUP`, `AZURE_REGION`
 - `APP_NAME`, `ACR_NAME`, `STORAGE_ACCOUNT_NAME`, `CONTAINER_APPS_ENVIRONMENT`
 - `MONITORING_SUBSCRIPTIONS` as comma-separated subscription IDs
+- `CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID` as the ARM resource ID of the approved platform Log Analytics workspace
 - Optional `LOG_ANALYTICS_WORKSPACES_JSON`, a JSON array such as:
   `[{"workspace_id":"<workspace-guid>","resource_id":"/subscriptions/<subscription-guid>/resourceGroups/<resource-group>/providers/Microsoft.OperationalInsights/workspaces/<workspace-name>"}]`
 
@@ -80,7 +84,7 @@ There is no defensible universal monthly amount without a region, cluster count,
 | Container Apps Jobs | Runtime per cluster, retries, interval | Five-minute default; job exits on completion |
 | Storage | Region, Parquet bytes, read/write transactions, lifecycle tier | Standard LRS, Hot then Cool after 90 days, configurable 365-day retention |
 | ACR | Basic registry tier and image retention | Basic; admin account disabled |
-| Logs/monitoring | Workspace ingestion volume, query frequency, retention | ACA environment logs disabled; Azure Local platform metrics have no extra charge; Insights event ingestion and workspace retention are billed by Azure Monitor |
+| Logs/monitoring | Workspace ingestion volume, query frequency, retention | ACA environment logs and metrics route to the configured workspace; its existing daily cap applies; Insights event ingestion and retention are billed by Azure Monitor |
 | Network | Egress and private endpoints | Public HTTPS endpoints by default; private networking is a deployment extension |
 
 Use the Azure Local metrics guide's stated platform metric availability and actual Azure Monitor responses when estimating query volume. Storage grows approximately with `(metric rows per interval × average compressed row size × clusters × intervals/day × retained days)`, while deterministic reruns replace the same batch.

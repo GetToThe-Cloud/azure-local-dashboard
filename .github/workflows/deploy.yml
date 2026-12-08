@@ -37,10 +37,11 @@ jobs:
           ACR_NAME: ${{ vars.ACR_NAME }}
           STORAGE_NAME: ${{ vars.STORAGE_ACCOUNT_NAME }}
           ENVIRONMENT_NAME: ${{ vars.CONTAINER_APPS_ENVIRONMENT }}
+          CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID: ${{ vars.CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID }}
           MONITORING_SUBSCRIPTIONS: ${{ vars.MONITORING_SUBSCRIPTIONS }}
           LOG_ANALYTICS_WORKSPACES_JSON: ${{ vars.LOG_ANALYTICS_WORKSPACES_JSON }}
         run: |
-          for value in "$RESOURCE_GROUP" "$REGION" "$APP_NAME" "$ACR_NAME" "$STORAGE_NAME" "$ENVIRONMENT_NAME"; do
+          for value in "$RESOURCE_GROUP" "$REGION" "$APP_NAME" "$ACR_NAME" "$STORAGE_NAME" "$ENVIRONMENT_NAME" "$CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID"; do
             test -n "$value" || { echo "A required deployment variable is empty."; exit 1; }
           done
           if [[ -z "$MONITORING_SUBSCRIPTIONS" ]]; then
@@ -52,6 +53,16 @@ jobs:
           import os
           import re
           import uuid
+
+          diagnostic_workspace_id = os.environ["CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID"].strip()
+          if not re.fullmatch(
+              r"/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[^/]+/"
+              r"providers/Microsoft\.OperationalInsights/workspaces/[^/]+",
+              diagnostic_workspace_id,
+              re.IGNORECASE,
+          ):
+              raise SystemExit("CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID is invalid.")
+          uuid.UUID(diagnostic_workspace_id.split("/")[2])
 
           raw = os.environ.get("LOG_ANALYTICS_WORKSPACES_JSON", "").strip()
           if raw:
@@ -131,6 +142,7 @@ jobs:
           ACR_NAME: ${{ vars.ACR_NAME }}
           STORAGE_NAME: ${{ vars.STORAGE_ACCOUNT_NAME }}
           ENVIRONMENT_NAME: ${{ vars.CONTAINER_APPS_ENVIRONMENT }}
+          CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID: ${{ vars.CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID }}
           MONITORING_SUBSCRIPTIONS: ${{ vars.MONITORING_SUBSCRIPTIONS }}
           LOG_ANALYTICS_WORKSPACES_JSON: ${{ vars.LOG_ANALYTICS_WORKSPACES_JSON }}
         run: |
@@ -147,6 +159,7 @@ jobs:
               "registryName": os.environ["ACR_NAME"],
               "storageAccountName": os.environ["STORAGE_NAME"],
               "environmentName": os.environ["ENVIRONMENT_NAME"],
+              "containerAppsLogAnalyticsWorkspaceResourceId": os.environ["CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID"],
               "monitoringSubscriptionIds": [
                   item.strip()
                   for item in os.environ["MONITORING_SUBSCRIPTIONS"].split(",")
@@ -191,6 +204,7 @@ jobs:
           ACR_NAME: ${{ vars.ACR_NAME }}
           STORAGE_NAME: ${{ vars.STORAGE_ACCOUNT_NAME }}
           ENVIRONMENT_NAME: ${{ vars.CONTAINER_APPS_ENVIRONMENT }}
+          CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID: ${{ vars.CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID }}
           MONITORING_SUBSCRIPTIONS: ${{ vars.MONITORING_SUBSCRIPTIONS }}
           IMAGE_TAG: ${{ steps.build.outputs.image_tag }}
           APP_VERSION: ${{ steps.build.outputs.version }}
@@ -223,6 +237,7 @@ jobs:
               "registryName": os.environ["ACR_NAME"],
               "storageAccountName": os.environ["STORAGE_NAME"],
               "environmentName": os.environ["ENVIRONMENT_NAME"],
+              "containerAppsLogAnalyticsWorkspaceResourceId": os.environ["CONTAINER_APPS_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID"],
               "monitoringSubscriptionIds": subscriptions,
               "logAnalyticsWorkspaces": log_analytics_workspaces,
               "applicationImage": os.environ["IMAGE"],

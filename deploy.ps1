@@ -7,6 +7,7 @@ param(
     [string[]] $MonitoringSubscriptionIds = @(),
     [string[]] $LogAnalyticsWorkspaceIds = @(),
     [string[]] $LogAnalyticsWorkspaceResourceIds = @(),
+    [string] $ContainerAppsLogAnalyticsWorkspaceResourceId,
     [int] $RetentionDays = 365,
     [int] $CollectionIntervalMinutes = 5,
     [string] $ImageTag = '0.1.0',
@@ -167,6 +168,13 @@ if (-not $Location) {
 if (-not $ResourceGroupName -or -not $Location) {
     throw 'Resource group and region are required.'
 }
+if (-not $ContainerAppsLogAnalyticsWorkspaceResourceId) {
+    $ContainerAppsLogAnalyticsWorkspaceResourceId = Read-Host 'Container Apps Log Analytics workspace resource ID'
+}
+$ContainerAppsLogAnalyticsWorkspaceResourceId = $ContainerAppsLogAnalyticsWorkspaceResourceId.TrimEnd('/')
+if ($ContainerAppsLogAnalyticsWorkspaceResourceId -notmatch '^/subscriptions/([0-9a-f-]{36})/resourceGroups/([^/]+)/providers/Microsoft\.OperationalInsights/workspaces/([^/]+)$') {
+    throw 'Container Apps Log Analytics workspace resource ID must identify a Microsoft.OperationalInsights/workspaces resource.'
+}
 if ($MonitoringSubscriptionIds.Count -eq 0) {
     $MonitoringSubscriptionIds = @($SubscriptionId)
 }
@@ -255,6 +263,7 @@ $baseParameters = [ordered]@{
     environmentName = $environmentName
     monitoringSubscriptionIds = @($MonitoringSubscriptionIds)
     logAnalyticsWorkspaces = @($logAnalyticsWorkspaces)
+    containerAppsLogAnalyticsWorkspaceResourceId = $ContainerAppsLogAnalyticsWorkspaceResourceId
     collectionIntervalMinutes = $CollectionIntervalMinutes
     retentionDays = $RetentionDays
     applicationImage = ''
@@ -284,6 +293,7 @@ $deploymentParameters = [ordered]@{
     environmentName = $environmentName
     monitoringSubscriptionIds = @($MonitoringSubscriptionIds)
     logAnalyticsWorkspaces = @($logAnalyticsWorkspaces)
+    containerAppsLogAnalyticsWorkspaceResourceId = $ContainerAppsLogAnalyticsWorkspaceResourceId
     collectionIntervalMinutes = $CollectionIntervalMinutes
     retentionDays = $RetentionDays
     applicationImage = $image
