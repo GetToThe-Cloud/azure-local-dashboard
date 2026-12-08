@@ -1,0 +1,198 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Read version metadata
+        id: build
+        run: |
+          echo "version=$(node -p \"require('./frontend/package.json').version\")" >> "$GITHUB_OUTPUT"
+          echo "timestamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$(node -p \"require('./frontend/package.json').version\")-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - name: Validate deployment configuration
+        env:
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          REGION: ${{ vars.AZURE_REGION }}
+          APP_NAME: ${{ vars.APP_NAME }}
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          STORAGE_NAME: ${{ vars.STORAGE_ACCOUNT_NAME }}
+          ENVIRONMENT_NAME: ${{ vars.CONTAINER_APPS_ENVIRONMENT }}
+          MONITORING_SUBSCRIPTIONS: ${{ vars.MONITORING_SUBSCRIPTIONS }}
+        run: |
+          for value in "$RESOURCE_GROUP" "$REGION" "$APP_NAME" "$ACR_NAME" "$STORAGE_NAME" "$ENVIRONMENT_NAME"; do
+            test -n "$value" || { echo "A required deployment variable is empty."; exit 1; }
+          done
+          if [[ -z "$MONITORING_SUBSCRIPTIONS" ]]; then
+            echo "Set MONITORING_SUBSCRIPTIONS to comma-separated subscription IDs."
+            exit 1
+          fi
+      - name: Ensure resource group
+        env:
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          REGION: ${{ vars.AZURE_REGION }}
+        run: az group create --name "$RESOURCE_GROUP" --location "$REGION" --output none
+      - name: Determine bootstrap state
+        id: bootstrap
+        env:
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          APP_NAME: ${{ vars.APP_NAME }}
+        run: |
+          fqdn=$(az containerapp list --resource-group "$RESOURCE_GROUP" --output json | python -c '
+          import json, os, sys
+          apps = json.load(sys.stdin)
+          app = next((item for item in apps if item["name"].casefold() == os.environ["APP_NAME"].casefold()), None)
+          if app:
+              fqdn = app.get("properties", {}).get("configuration", {}).get("ingress", {}).get("fqdn")
+              if not fqdn:
+                  raise SystemExit("Existing Container App has no ingress hostname.")
+              print(fqdn)
+          ')
+          if [[ -z "$fqdn" ]]; then
+            echo "required=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          status=$(curl --fail --silent --show-error --retry 12 --retry-delay 5 --retry-all-errors "https://$fqdn/api/auth/status")
+          required=$(printf '%s' "$status" | python -c '
+          import json, sys
+          state = json.load(sys.stdin)
+          initialized = state.get("bootstrap_initialized")
+          if not isinstance(initialized, bool):
+              raise SystemExit("Dashboard does not report bootstrap initialization state.")
+          print(str(not initialized).lower())
+          ')
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+      - name: Validate bootstrap secret
+        env:
+          BOOTSTRAP_REQUIRED: ${{ steps.bootstrap.outputs.required }}
+          BOOTSTRAP_ADMIN_TOKEN: ${{ secrets.BOOTSTRAP_ADMIN_TOKEN }}
+        run: |
+          if [[ "$BOOTSTRAP_REQUIRED" == "true" && -z "$BOOTSTRAP_ADMIN_TOKEN" ]]; then
+            echo "Set the BOOTSTRAP_ADMIN_TOKEN secret for the first administrator setup."
+            exit 1
+          fi
+      - name: Provision base infrastructure
+        env:
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          REGION: ${{ vars.AZURE_REGION }}
+          APP_NAME: ${{ vars.APP_NAME }}
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          STORAGE_NAME: ${{ vars.STORAGE_ACCOUNT_NAME }}
+          ENVIRONMENT_NAME: ${{ vars.CONTAINER_APPS_ENVIRONMENT }}
+          MONITORING_SUBSCRIPTIONS: ${{ vars.MONITORING_SUBSCRIPTIONS }}
+        run: |
+          subscriptions=$(python -c 'import json,os; print(json.dumps([s.strip() for s in os.environ["MONITORING_SUBSCRIPTIONS"].split(",") if s.strip()]))')
+          az deployment group create \
+            --name opsmonitor \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file infra/main.bicep \
+            --parameters \
+              "appName=$APP_NAME" \
+              "registryName=$ACR_NAME" \
+              "storageAccountName=$STORAGE_NAME" \
+              "environmentName=$ENVIRONMENT_NAME" \
+              "monitoringSubscriptionIds=$subscriptions" \
+              "applicationImage="
+      - name: Build and push container
+        env:
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          IMAGE_TAG: ${{ steps.build.outputs.image_tag }}
+        run: |
+          az acr build \
+            --registry "$ACR_NAME" \
+            --image "operations-monitor:$IMAGE_TAG" \
+            --file Dockerfile \
+            .
+      - name: Deploy app and collector job
+        env:
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          APP_NAME: ${{ vars.APP_NAME }}
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          STORAGE_NAME: ${{ vars.STORAGE_ACCOUNT_NAME }}
+          ENVIRONMENT_NAME: ${{ vars.CONTAINER_APPS_ENVIRONMENT }}
+          MONITORING_SUBSCRIPTIONS: ${{ vars.MONITORING_SUBSCRIPTIONS }}
+          IMAGE_TAG: ${{ steps.build.outputs.image_tag }}
+          APP_VERSION: ${{ steps.build.outputs.version }}
+          GIT_SHA: ${{ github.sha }}
+          BUILD_TIMESTAMP: ${{ steps.build.outputs.timestamp }}
+          BOOTSTRAP_REQUIRED: ${{ steps.bootstrap.outputs.required }}
+          BOOTSTRAP_ADMIN_TOKEN: ${{ secrets.BOOTSTRAP_ADMIN_TOKEN }}
+        run: |
+          IMAGE="$(az acr show --name "$ACR_NAME" --query loginServer --output tsv)/operations-monitor:$IMAGE_TAG"
+          export IMAGE
+          parameter_file=$(mktemp)
+          chmod 600 "$parameter_file"
+          trap 'rm -f "$parameter_file"' EXIT
+          python - "$parameter_file" <<'PY'
+          import json
+          import os
+          import sys
+
+          subscriptions = [
+              item.strip()
+              for item in os.environ["MONITORING_SUBSCRIPTIONS"].split(",")
+              if item.strip()
+          ]
+          values = {
+              "appName": os.environ["APP_NAME"],
+              "registryName": os.environ["ACR_NAME"],
+              "storageAccountName": os.environ["STORAGE_NAME"],
+              "environmentName": os.environ["ENVIRONMENT_NAME"],
+              "monitoringSubscriptionIds": subscriptions,
+              "applicationImage": os.environ["IMAGE"],
+              "appVersion": os.environ["APP_VERSION"],
+              "gitSha": os.environ["GIT_SHA"],
+              "buildTimestamp": os.environ["BUILD_TIMESTAMP"],
+              "bootstrapAdminToken": (
+                  os.environ["BOOTSTRAP_ADMIN_TOKEN"]
+                  if os.environ["BOOTSTRAP_REQUIRED"] == "true"
+                  else ""
+              ),
+          }
+          document = {
+              "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+              "contentVersion": "1.0.0.0",
+              "parameters": {
+                  name: {"value": value}
+                  for name, value in values.items()
+              },
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as parameters_file:
+              json.dump(document, parameters_file)
+          PY
+          az deployment group create \
+            --name opsmonitor \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file infra/main.bicep \
+            --parameters "@$parameter_file"
+      - name: Verify deployment
+        env:
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          APP_NAME: ${{ vars.APP_NAME }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          fqdn=$(az containerapp show --name "$APP_NAME" --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn --output tsv)
+          url="https://$fqdn"
+          curl --fail --retry 24 --retry-delay 10 --retry-all-errors "$url/api/healthz"
+          deployed_sha=$(curl --fail --retry 12 --retry-delay 5 --retry-all-errors "$url/api/version" | python -c 'import json,sys; print(json.load(sys.stdin)["commit"])')
+          test "$deployed_sha" = "$GIT_SHA"

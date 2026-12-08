@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+
+def csrf(client: TestClient) -> str:
+    return client.get("/api/auth/csrf").json()["csrf_token"]
+
+
+def bootstrap_admin(client: TestClient) -> dict[str, Any]:
+    token = csrf(client)
+    response = client.post(
+        "/api/auth/bootstrap",
+        headers={"X-CSRF-Token": token},
+        json={
+            "email": "admin@example.test",
+            "display_name": "Platform Admin",
+            "password": "Correct Horse Battery 42!",
+            "bootstrap_token": "test-bootstrap-token",
+        },
+    )
+    assert response.status_code == 200
+    return response.json()["user"]
+
+
+def test_bootstrap_is_one_time_and_uses_secure_session(client: TestClient) -> None:
+    assert client.get("/api/auth/status").json() == {
+        "bootstrap_available": True,
+        "bootstrap_initialized": False,
+    }
+    user = bootstrap_admin(client)
+    assert user["role"] == "Platform Admin"
+    assert client.cookies.get("ops_session")
+    assert client.get("/api/auth/status").json() == {
+        "bootstrap_available": False,
+        "bootstrap_initialized": True,
+    }
+
+    second_token = csrf(client)
+    response = client.post(
+        "/api/auth/bootstrap",
+        headers={"X-CSRF-Token": second_token},
+        json={
+            "email": "other@example.test",
+            "display_name": "Other Admin",
+            "password": "Correct Horse Battery 43!",
+            "bootstrap_token": "test-bootstrap-token",
+        },
+    )
+    assert response.status_code == 409
+
+
+def test_login_requires_csrf_and_authenticates_local_account(client: TestClient) -> None:
+    bootstrap_admin(client)
+    client.post("/api/auth/logout", headers={"X-CSRF-Token": client.cookies["ops_csrf"]})
+    token = csrf(client)
+    denied = client.post(
+        "/api/auth/login",
+        json={"email": "admin@example.test", "password": "Correct Horse Battery 42!"},
+    )
+    assert denied.status_code == 403
+
+    response = client.post(
+        "/api/auth/login",
+        headers={"X-CSRF-Token": token},
+        json={"email": "ADMIN@example.test", "password": "Correct Horse Battery 42!"},
+    )
+    assert response.status_code == 200
+    assert response.json()["user"]["role"] == "Platform Admin"
+    assert client.cookies.get("ops_session")
+
+
+def test_cluster_permissions_filter_aggregates_and_detail_reads(client: TestClient) -> None:
+    admin = bootstrap_admin(client)
+    monitoring_store = client.app.state.monitoring_store
+    monitoring_store.summary["clusters"] = [
+        {
+            "id": (
+                "/subscriptions/one/resourceGroups/rg/providers/"
+                "Microsoft.AzureStackHCI/clusters/visible"
+            ),
+            "name": "visible",
+            "subscription_id": "one",
+            "resource_group": "rg",
+            "health_status": "unknown",
+            "last_collected_at": None,
+            "latest_metrics": {},
+            "vm_count": 2,
+        },
+        {
+            "id": (
+                "/subscriptions/two/resourceGroups/rg/providers/"
+                "Microsoft.AzureStackHCI/clusters/hidden"
+            ),
+            "name": "hidden",
+            "subscription_id": "two",
+            "resource_group": "rg",
+            "health_status": "critical",
+            "last_collected_at": None,
+            "latest_metrics": {},
+            "vm_count": None,
+        },
+    ]
+    assert client.get("/api/dashboard").json()["total_vms"] is None
+    token = client.cookies["ops_csrf"]
+    create = client.post(
+        "/api/admin/users",
+        headers={"X-CSRF-Token": token},
+        json={
+            "email": "operator@example.test",
+            "display_name": "Assigned Operator",
+            "password": "Another Safe Password 44!",
+            "role": "Operator",
+            "cluster_permissions": [monitoring_store.summary["clusters"][0]["id"]],
+        },
+    )
+    assert create.status_code == 201
+    assert admin["role"] == "Platform Admin"
+
+    client.post("/api/auth/logout", headers={"X-CSRF-Token": client.cookies["ops_csrf"]})
+    token = csrf(client)
+    login = client.post(
+        "/api/auth/login",
+        headers={"X-CSRF-Token": token},
+        json={"email": "operator@example.test", "password": "Another Safe Password 44!"},
+    )
+    assert login.status_code == 200
+
+    dashboard = client.get("/api/dashboard")
+    assert dashboard.status_code == 200
+    assert [cluster["name"] for cluster in dashboard.json()["clusters"]] == ["visible"]
+    assert dashboard.json()["total_clusters"] == 1
+    assert dashboard.json()["total_vms"] == 2
+    hidden = client.get(
+        "/api/cluster",
+        params={
+            "cluster_id": monitoring_store.summary["clusters"][1]["id"],
+        },
+    )
+    assert hidden.status_code == 404
+    visible_case_variant = client.get(
+        "/api/cluster",
+        params={
+            "cluster_id": monitoring_store.summary["clusters"][0]["id"].upper(),
+        },
+    )
+    assert visible_case_variant.status_code == 200
+
+
+def test_password_reset_revokes_existing_sessions(client: TestClient) -> None:
+    admin = bootstrap_admin(client)
+    token = client.cookies["ops_csrf"]
+    issued = client.post(
+        f"/api/admin/users/{admin['id']}/reset-password",
+        headers={"X-CSRF-Token": token},
+    )
+    assert issued.status_code == 200
+    reset_token = issued.json()["reset_token"]
+
+    token = csrf(client)
+    reset = client.post(
+        "/api/auth/reset-password",
+        headers={"X-CSRF-Token": token},
+        json={"token": reset_token, "new_password": "New Secure Password 55!"},
+    )
+    assert reset.status_code == 200
+    assert client.get("/api/auth/session").status_code == 401
+
+    token = csrf(client)
+    login = client.post(
+        "/api/auth/login",
+        headers={"X-CSRF-Token": token},
+        json={"email": "admin@example.test", "password": "New Secure Password 55!"},
+    )
+    assert login.status_code == 200
+
+
+def test_non_admin_cannot_read_user_directory(client: TestClient) -> None:
+    bootstrap_admin(client)
+    client.post("/api/auth/logout", headers={"X-CSRF-Token": client.cookies["ops_csrf"]})
+    token = csrf(client)
+    response = client.post(
+        "/api/auth/login",
+        headers={"X-CSRF-Token": token},
+        json={"email": "missing@example.test", "password": "not the password"},
+    )
+    assert response.status_code == 401
+    assert client.get("/api/admin/users").status_code == 401

@@ -1,0 +1,91 @@
+# Deployment
+
+## Prerequisites
+
+- Azure CLI, signed in to the intended tenant/subscription.
+- Azure permissions to create resource groups/resources, assign managed-identity roles, and assign Reader at each monitored subscription. The deployment identity generally needs `Owner` or a combination including role-assignment permissions at all target scopes.
+- A supported Container Apps region and a globally available ACR and Storage account name.
+- PowerShell 7+ for `deploy.ps1`. The script uses ACR's remote build, so a local Docker daemon is not required.
+
+## Deploy from PowerShell
+
+From the repository root:
+
+```powershell
+./deploy.ps1 `
+  -SubscriptionId '<deployment-subscription-id>' `
+  -ResourceGroupName 'rg-azure-local-ops' `
+  -Location 'eastus' `
+  -MonitoringSubscriptionIds @('<cluster-subscription-id>') `
+  -AdminEmail 'ops-admin@example.com' `
+  -AdminDisplayName 'Operations Admin'
+```
+
+If `-AdminPassword` is omitted, the script prompts using a SecureString. To run noninteractively, pass a SecureString from a secure job and provide all deployment parameters. Do not put an administrator password or bootstrap value in repository files or command history.
+
+The script deterministically names ACR and Storage from the subscription, resource group, and app name. It writes ARM parameters to a temporary user-restricted file, removes it after deployment, and never puts the bootstrap token in Azure CLI arguments. It then:
+
+1. Validates Azure CLI access and selects the deployment subscription.
+2. Creates the resource group and deploys base infrastructure.
+3. Builds the image remotely in ACR and deploys the dashboard and scheduled collector.
+4. Uses a random, one-time bootstrap token to create the initial Platform Admin over HTTPS, then redeploys without that token.
+5. Prints the application URL and job name.
+
+Subsequent runs check the existing app's explicit bootstrap-initialized state, do not reset existing users, and ensure the one-time token is absent. Resource names are stable for the same deployment inputs. Target subscription role assignments are optional by supplying `-MonitoringSubscriptionIds`; every target scope must allow role assignment by the deployment identity.
+
+The infrastructure-only deployment mode is also available by omitting `applicationImage`. The two-phase deployment is intentional: it provisions ACR before building and deploying the private image.
+
+## Container image and configuration
+
+The root `Dockerfile` builds the Vite frontend and installs the FastAPI backend in a Python 3.12 slim image. The runtime user is non-root and serves the compiled UI and `/api` from the same origin. Container App settings include:
+
+- `APP_ENV=production`, `APP_VERSION`, `GIT_SHA`, and `BUILD_TIMESTAMP`.
+- Managed-identity Azure Table and Blob endpoints.
+- `AZURE_SUBSCRIPTIONS`, `COLLECTION_INTERVAL_MINUTES`, and `RETENTION_DAYS`.
+- A one-time `BOOTSTRAP_ADMIN_TOKEN` only during initial setup.
+
+The Container App is HTTPS-only, uses consumption resources, scales from zero to three replicas, and uses an HTTP concurrency rule. The scheduled job defaults to every five minutes and terminates after collection. The collector uses one shared managed identity and a renewable Blob lease. Check runtime support, quota, and API permissions in the target Azure environment before production.
+
+The default Storage account permits public network access but disables public blob access and shared-key authentication. Configure private endpoints, DNS, and Container Apps VNet integration before using this with storage accounts that require private connectivity.
+
+## GitHub Actions with OIDC
+
+Configure a federated identity credential on the deployment service principal for the repository and `production` environment. Do not create a client secret. Grant the principal the deployment and role-assignment permissions described above.
+
+Add these repository/environment variables:
+
+- `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
+- `AZURE_RESOURCE_GROUP`, `AZURE_REGION`
+- `APP_NAME`, `ACR_NAME`, `STORAGE_ACCOUNT_NAME`, `CONTAINER_APPS_ENVIRONMENT`
+- `MONITORING_SUBSCRIPTIONS` as comma-separated subscription IDs
+
+Add the `BOOTSTRAP_ADMIN_TOKEN` Actions secret only for first-time bootstrap. Run the `Deploy` workflow manually and enter the token in the initial setup form to create the administrator. The workflow checks `/api/auth/status` and only requires this secret while bootstrap is uninitialized. After setup, remove the GitHub secret and run Deploy again; that deployment clears the ACA bootstrap secret. Later deployments do not require bootstrap credentials. Deployment parameters, including the token, are passed to Azure CLI through a short-lived, mode-600 file rather than command-line values.
+
+CI runs the frontend build/linter/audit, backend tests/linter/dependency audit, Bicep compilation, Docker build, and Trivy high/critical image scan. Deployment builds a commit-tagged image, applies Bicep with OIDC, checks `/api/healthz`, and verifies `/api/version` returns the expected commit.
+
+## Cost model and optimization
+
+There is no defensible universal monthly amount without a region, cluster count, metrics returned, history volume, query rate, and schedule. Estimate in the [Azure Pricing Calculator](https://azure.microsoft.com/pricing/calculator/) using:
+
+| Cost area | Main variables | Current setting |
+|---|---|---|
+| Container Apps | vCPU-seconds, memory-seconds, requests, cold-start and active time | Consumption; app min replicas 0; one 0.25 vCPU/0.5 GiB job per interval |
+| Container Apps Jobs | Runtime per cluster, retries, interval | Five-minute default; job exits on completion |
+| Storage | Region, Parquet bytes, read/write transactions, lifecycle tier | Standard LRS, Hot then Cool after 90 days, configurable 365-day retention |
+| ACR | Basic registry tier and image retention | Basic; admin account disabled |
+| Logs/monitoring | Ingestion, query frequency, retention | ACA environment logs disabled by default; Azure Local platform metrics are queried only when supported |
+| Network | Egress and private endpoints | Public HTTPS endpoints by default; private networking is a deployment extension |
+
+Use the Azure Local metrics guide's stated platform metric availability and actual Azure Monitor responses when estimating query volume. Storage grows approximately with `(metric rows per interval × average compressed row size × clusters × intervals/day × retained days)`, while deterministic reruns replace the same batch.
+
+## Operational checks and rollback
+
+- Confirm the first collection in `/api/admin/collector` and verify `summaries/latest.json` exists.
+- Check Container Apps Job execution history and storage/data-plane role assignments when collection is stale.
+- Check `/api/version` after each deployment.
+- Roll back by redeploying the previous image tag through the same Bicep deployment workflow. The app currently has no automated rollback controller or database migration mechanism.
+- Test upgrades and rollback in a non-production resource group first. The backend schema is versioned only through the application release; no production migration has been run here.
+
+## Real Azure validation still required
+
+This repository has not been deployed into an Azure subscription. Before production use, validate Container Apps API support and quotas in the chosen region, cross-subscription role assignments, table/blob managed-identity access with shared keys disabled, ACR image pulls, Azure Monitor metric definitions and metric query cadence, cold-start behavior, collector lease renewal, lifecycle policy behavior, and measured cost.

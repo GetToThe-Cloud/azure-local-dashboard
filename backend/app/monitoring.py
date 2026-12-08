@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import logging
+import math
+import tempfile
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+logger = logging.getLogger(__name__)
+
+DOCUMENTED_CLUSTER_METRICS = (
+    "Percentage CPU",
+    "Network In/Sec",
+    "Network Out/Sec",
+    "Disk Read Bytes/Sec",
+    "Disk Write Bytes/Sec",
+    "Disk Read Operations/Sec",
+    "Disk Write Operations/Sec",
+    "Used Memory Bytes",
+)
+
+
+class HistoryUnavailable(RuntimeError):
+    pass
+
+
+class BlobMonitoringStore:
+    def __init__(
+        self,
+        endpoint: str | None,
+        metric_container: str,
+        summary_container: str,
+    ) -> None:
+        self.endpoint = endpoint
+        self.metric_container = metric_container
+        self.summary_container = summary_container
+        self._service = None
+        if endpoint:
+            from azure.identity import DefaultAzureCredential
+            from azure.storage.blob import BlobServiceClient
+
+            self._service = BlobServiceClient(
+                account_url=endpoint,
+                credential=DefaultAzureCredential(exclude_interactive_browser_credential=True),
+            )
+
+    def get_lock_blob(self) -> Any:
+        if self._service is None:
+            raise RuntimeError("Blob storage is required for collection")
+        return self._service.get_blob_client(
+            container=self.summary_container,
+            blob="collector.lock",
+        )
+
+    def read_summary(self) -> dict[str, Any]:
+        if self._service is None:
+            return empty_summary()
+
+        from azure.core.exceptions import ResourceNotFoundError
+
+        blob = self._service.get_blob_client(container=self.summary_container, blob="latest.json")
+        try:
+            payload = blob.download_blob().readall()
+        except ResourceNotFoundError:
+            return empty_summary()
+        return json.loads(payload)
+
+    def write_summary(self, summary: dict[str, Any]) -> None:
+        if self._service is None:
+            raise RuntimeError("Blob storage is required for collection")
+
+        from azure.storage.blob import ContentSettings
+
+        blob = self._service.get_blob_client(container=self.summary_container, blob="latest.json")
+        blob.upload_blob(
+            json.dumps(summary, separators=(",", ":"), allow_nan=False).encode(),
+            overwrite=True,
+            content_settings=ContentSettings(content_type="application/json"),
+        )
+
+    def write_metrics(
+        self,
+        cluster_id: str,
+        batch_end: datetime,
+        rows: list[dict[str, Any]],
+    ) -> str | None:
+        if self._service is None:
+            raise RuntimeError("Blob storage is required for collection")
+        if not rows:
+            return None
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from azure.storage.blob import ContentSettings
+
+        cluster_hash = hashlib.sha256(cluster_id.casefold().encode()).hexdigest()[:32]
+        day = batch_end.astimezone(UTC)
+        path = (
+            f"cluster={cluster_hash}/year={day:%Y}/month={day:%m}/day={day:%d}/"
+            f"metrics-{day:%Y%m%dT%H%M%SZ}.parquet"
+        )
+        table = pa.Table.from_pylist(rows)
+        buffer = io.BytesIO()
+        pq.write_table(table, buffer, compression="zstd", use_dictionary=True)
+        blob = self._service.get_blob_client(container=self.metric_container, blob=path)
+        blob.upload_blob(
+            buffer.getvalue(),
+            overwrite=True,
+            content_settings=ContentSettings(content_type="application/vnd.apache.parquet"),
+        )
+        return path
+
+    def query_history(
+        self,
+        cluster_id: str,
+        start: datetime,
+        end: datetime,
+    ) -> list[dict[str, Any]]:
+        if self._service is None:
+            raise HistoryUnavailable("Historical storage is not configured")
+        if start.tzinfo is None or end.tzinfo is None or start >= end:
+            raise ValueError("A valid UTC date range is required")
+        if end - start > timedelta(days=365):
+            raise ValueError("History requests are limited to 365 days")
+
+        cluster_hash = hashlib.sha256(cluster_id.casefold().encode()).hexdigest()[:32]
+        container = self._service.get_container_client(self.metric_container)
+        blobs: list[str] = []
+        for year in range(start.year, end.year + 1):
+            prefix = f"cluster={cluster_hash}/year={year:04d}/"
+            for item in container.list_blobs(name_starts_with=prefix):
+                item_date = parquet_blob_date(item.name)
+                if item_date and start.date() <= item_date <= end.date():
+                    blobs.append(item.name)
+        if not blobs:
+            return []
+
+        with tempfile.TemporaryDirectory(prefix="ops-history-") as directory:
+            local_files: list[str] = []
+            for index, blob_name in enumerate(blobs):
+                destination = Path(directory) / f"{index}.parquet"
+                payload = container.download_blob(blob_name).readall()
+                destination.write_bytes(payload)
+                local_files.append(str(destination))
+
+            paths = ", ".join("'" + path.replace("'", "''") + "'" for path in local_files)
+            query = f"""
+                SELECT timestamp, cluster_id, metric_name, unit, aggregation,
+                       value, dimensions_json
+                FROM read_parquet([{paths}], union_by_name = true)
+                WHERE lower(cluster_id) = lower(?)
+                  AND timestamp >= ? AND timestamp <= ?
+                ORDER BY timestamp, metric_name, aggregation
+            """
+            with duckdb.connect(":memory:") as connection:
+                cursor = connection.execute(
+                    query,
+                    [cluster_id, start.astimezone(UTC), end.astimezone(UTC)],
+                )
+                columns = [description[0] for description in cursor.description]
+                return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+
+
+def parquet_blob_date(blob_name: str) -> date | None:
+    parts = blob_name.split("/")
+    try:
+        values = {part.split("=", 1)[0]: part.split("=", 1)[1] for part in parts if "=" in part}
+        return date(
+            int(values["year"]),
+            int(values["month"]),
+            int(values["day"]),
+        )
+    except (KeyError, ValueError):
+        return None
+
+
+def empty_summary() -> dict[str, Any]:
+    return {
+        "generated_at": None,
+        "last_successful_collection": None,
+        "collection_failures": [],
+        "clusters": [],
+    }
+
+
+def summarize_cluster(
+    resource: dict[str, Any],
+    last_collected_at: str | None,
+    latest_metrics: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Keep unknown values explicit; ARM resource shape alone does not prove health."""
+    return {
+        "id": resource["id"],
+        "name": resource["name"],
+        "subscription_id": resource.get("subscriptionId"),
+        "resource_group": resource.get("resourceGroup"),
+        "location": resource.get("location"),
+        "health_status": "unknown",
+        "node_count": None,
+        "vm_count": None,
+        "total_storage_bytes": None,
+        "used_storage_bytes": None,
+        "active_errors": None,
+        "active_warnings": None,
+        "current_version": None,
+        "update_status": "unavailable",
+        "last_successful_update_at": None,
+        "last_collected_at": last_collected_at,
+        "latest_metrics": latest_metrics,
+    }
+
+
+def last_metric_values(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    latest: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row["aggregation"].casefold() != "average":
+            continue
+        name = row["metric_name"]
+        current = latest.get(name)
+        if current is None or row["timestamp"] > current["timestamp"]:
+            latest[name] = {
+                "value": row["value"],
+                "unit": row["unit"],
+                "timestamp": row["timestamp"].isoformat().replace("+00:00", "Z"),
+            }
+    return latest
+
+
+def documented_metric_names(definitions: list[Any]) -> list[tuple[str, str]]:
+    """Return only documented metrics actually offered by this Azure resource."""
+    supported = {name.casefold() for name in DOCUMENTED_CLUSTER_METRICS}
+    result: list[tuple[str, str]] = []
+    for definition in definitions:
+        name = getattr(getattr(definition, "name", None), "value", None)
+        if not name or name.casefold() not in supported:
+            continue
+        aggregations = [
+            str(getattr(item, "value", item)).split(".")[-1].title()
+            for item in (getattr(definition, "supported_aggregation_types", None) or [])
+        ]
+        primary = (
+            str(
+                getattr(
+                    getattr(definition, "primary_aggregation_type", None),
+                    "value",
+                    getattr(definition, "primary_aggregation_type", None),
+                )
+                or ""
+            )
+            .split(".")[-1]
+            .title()
+        )
+        aggregation = (
+            primary
+            if primary in aggregations
+            else next((item for item in aggregations if item == "Average"), "")
+        )
+        if aggregation:
+            result.append((name, aggregation))
+    return result
+
+
+def metric_rows(
+    cluster_id: str,
+    metrics: list[Any],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for metric in metrics:
+        metric_name = getattr(getattr(metric, "name", None), "value", None)
+        if not metric_name:
+            continue
+        unit_value = getattr(metric, "unit", None)
+        unit = str(getattr(unit_value, "value", unit_value) or "Unknown").split(".")[-1]
+        for timeseries in getattr(metric, "timeseries", None) or []:
+            dimensions = {
+                str(getattr(item.name, "value", item.name)): item.value
+                for item in (getattr(timeseries, "metadatavalues", None) or [])
+            }
+            for point in getattr(timeseries, "data", None) or []:
+                timestamp = getattr(point, "time_stamp", None)
+                if timestamp is None:
+                    continue
+                for aggregation in ("average", "minimum", "maximum", "total", "count"):
+                    value = getattr(point, aggregation, None)
+                    if value is None:
+                        continue
+                    numeric_value = float(value)
+                    if not math.isfinite(numeric_value):
+                        logger.warning(
+                            "Ignoring non-finite Azure Monitor value: metric=%s aggregation=%s",
+                            metric_name,
+                            aggregation,
+                        )
+                        continue
+                    rows.append(
+                        {
+                            "timestamp": timestamp.astimezone(UTC),
+                            "cluster_id": cluster_id,
+                            "metric_name": metric_name,
+                            "unit": unit,
+                            "aggregation": aggregation.title(),
+                            "value": numeric_value,
+                            "dimensions_json": json.dumps(
+                                dimensions, separators=(",", ":"), sort_keys=True
+                            ),
+                        }
+                    )
+    return rows

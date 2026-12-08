@@ -1,0 +1,301 @@
+[CmdletBinding()]
+param(
+    [string] $SubscriptionId,
+    [string] $ResourceGroupName,
+    [string] $Location,
+    [string] $AppName = 'azure-local-ops',
+    [string[]] $MonitoringSubscriptionIds = @(),
+    [int] $RetentionDays = 365,
+    [int] $CollectionIntervalMinutes = 5,
+    [string] $ImageTag = '0.1.0',
+    [string] $AdminEmail,
+    [string] $AdminDisplayName = 'Platform Administrator',
+    [securestring] $AdminPassword
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Assert-AzCommand {
+    param([string[]] $Arguments)
+    & az @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Azure CLI command failed (exit code $LASTEXITCODE)."
+    }
+}
+
+function Get-AzValue {
+    param([string[]] $Arguments)
+    $result = & az @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Azure CLI query failed (exit code $LASTEXITCODE)."
+    }
+    return ($result -join "`n").Trim()
+}
+
+function Invoke-BicepDeployment {
+    param(
+        [string] $TargetResourceGroup,
+        [System.Collections.IDictionary] $Parameters
+    )
+
+    $values = @{}
+    foreach ($name in $Parameters.Keys) {
+        $values[$name] = @{ value = $Parameters[$name] }
+    }
+    $document = [ordered]@{
+        '$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
+        contentVersion = '1.0.0.0'
+        parameters = $values
+    }
+    $parameterFile = Join-Path ([IO.Path]::GetTempPath()) "ops-monitor-$([Guid]::NewGuid().ToString('N')).json"
+    $stream = $null
+    try {
+        $stream = [IO.File]::Open(
+            $parameterFile,
+            [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write,
+            [IO.FileShare]::None
+        )
+        if (-not $IsWindows) {
+            [IO.File]::SetUnixFileMode(
+                $parameterFile,
+                [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite
+            )
+        }
+        $json = ConvertTo-Json -InputObject $document -Depth 20 -Compress
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Dispose()
+        $stream = $null
+
+        Assert-AzCommand -Arguments @(
+            'deployment', 'group', 'create',
+            '--name', 'opsmonitor',
+            '--resource-group', $TargetResourceGroup,
+            '--template-file', 'infra/main.bicep',
+            '--parameters', "@$parameterFile",
+            '--output', 'none'
+        )
+    }
+    finally {
+        if ($stream) {
+            $stream.Dispose()
+        }
+        if (Test-Path -LiteralPath $parameterFile) {
+            Remove-Item -LiteralPath $parameterFile -Force
+        }
+    }
+}
+
+function ConvertTo-PlainText {
+    param([securestring] $Value)
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Value)
+    try {
+        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
+    }
+    finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
+    }
+}
+
+function New-BootstrapToken {
+    $bytes = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+    return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function Invoke-Bootstrap {
+    param(
+        [string] $BaseUrl,
+        [string] $Token,
+        [string] $Email,
+        [string] $DisplayName,
+        [string] $Password
+    )
+    $session = [Microsoft.PowerShell.Commands.WebRequestSession]::new()
+    $csrf = $null
+    $deadline = (Get-Date).AddMinutes(10)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $csrf = Invoke-RestMethod -Uri "$BaseUrl/api/auth/csrf" -WebSession $session -TimeoutSec 20
+            break
+        }
+        catch {
+            Start-Sleep -Seconds 5
+        }
+    }
+    if (-not $csrf) {
+        throw 'Dashboard did not become ready for administrator bootstrap.'
+    }
+    $headers = @{ 'X-CSRF-Token' = $csrf.csrf_token }
+    $body = @{
+        email = $Email
+        display_name = $DisplayName
+        password = $Password
+        bootstrap_token = $Token
+    } | ConvertTo-Json -Compress
+    Invoke-RestMethod `
+        -Uri "$BaseUrl/api/auth/bootstrap" `
+        -Method Post `
+        -WebSession $session `
+        -Headers $headers `
+        -ContentType 'application/json' `
+        -Body $body | Out-Null
+}
+
+Write-Host 'Validating deployment prerequisites...'
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    throw 'PowerShell 7 or later is required.'
+}
+if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
+    throw 'Azure CLI (az) is required.'
+}
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+    Write-Host 'Docker is not required; Azure Container Registry builds the image.'
+}
+if (-not $SubscriptionId) {
+    $SubscriptionId = Get-AzValue -Arguments @('account', 'show', '--query', 'id', '--output', 'tsv')
+}
+Assert-AzCommand -Arguments @('account', 'set', '--subscription', $SubscriptionId)
+if (-not $ResourceGroupName) {
+    $ResourceGroupName = Read-Host 'Resource group name'
+}
+if (-not $Location) {
+    $Location = Read-Host 'Azure region (for example, eastus)'
+}
+if (-not $ResourceGroupName -or -not $Location) {
+    throw 'Resource group and region are required.'
+}
+if ($MonitoringSubscriptionIds.Count -eq 0) {
+    $MonitoringSubscriptionIds = @($SubscriptionId)
+}
+if (-not (Test-Path 'infra/main.bicep') -or -not (Test-Path 'Dockerfile')) {
+    throw 'Run deploy.ps1 from the repository root.'
+}
+
+$seed = "$SubscriptionId/$ResourceGroupName/$AppName"
+$hash = [Convert]::ToHexString(
+    [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
+).Substring(0, 8).ToLowerInvariant()
+$registryName = "ops$hash"
+$storageAccountName = "opslocal$hash"
+$environmentName = "$AppName-env"
+
+Write-Host "Creating or updating resource group $ResourceGroupName..."
+Assert-AzCommand -Arguments @(
+    'group', 'create', '--name', $ResourceGroupName, '--location', $Location,
+    '--output', 'none'
+)
+
+$appsJson = Get-AzValue -Arguments @(
+    'containerapp', 'list', '--resource-group', $ResourceGroupName, '--output', 'json'
+)
+$apps = if ($appsJson) { @($appsJson | ConvertFrom-Json) } else { @() }
+$existingApps = @($apps | Where-Object { $_.name -eq $AppName })
+if ($existingApps.Count -gt 1) {
+    throw 'Azure returned multiple Container Apps with the requested name.'
+}
+$existingApp = $existingApps | Select-Object -First 1
+$bootstrapNeeded = $true
+if ($existingApp) {
+    $fqdn = $existingApp.properties.configuration.ingress.fqdn
+    if (-not $fqdn) {
+        throw 'Existing Container App has no ingress hostname; refusing to infer bootstrap state.'
+    }
+    try {
+        $status = Invoke-RestMethod -Uri "https://$fqdn/api/auth/status" -TimeoutSec 30
+    }
+    catch {
+        throw 'Existing dashboard bootstrap state could not be verified; refusing to deploy.'
+    }
+    if ($null -eq $status.PSObject.Properties['bootstrap_initialized']) {
+        throw 'Existing dashboard does not report bootstrap initialization state; update it before continuing.'
+    }
+    $bootstrapNeeded = -not [bool]$status.bootstrap_initialized
+}
+if ($bootstrapNeeded) {
+    if (-not $AdminEmail) {
+        $AdminEmail = Read-Host 'Initial administrator email'
+    }
+    if (-not $AdminDisplayName) {
+        $AdminDisplayName = Read-Host 'Initial administrator display name'
+    }
+    if (-not $AdminPassword) {
+        $AdminPassword = Read-Host 'Initial administrator password (12+ characters)' -AsSecureString
+    }
+}
+
+$baseParameters = [ordered]@{
+    appName = $AppName
+    registryName = $registryName
+    storageAccountName = $storageAccountName
+    environmentName = $environmentName
+    monitoringSubscriptionIds = @($MonitoringSubscriptionIds)
+    collectionIntervalMinutes = $CollectionIntervalMinutes
+    retentionDays = $RetentionDays
+    applicationImage = ''
+}
+
+Write-Host 'Deploying cost-efficient base infrastructure...'
+Invoke-BicepDeployment -TargetResourceGroup $ResourceGroupName -Parameters $baseParameters
+
+$image = "$registryName.azurecr.io/operations-monitor:$ImageTag"
+Write-Host "Building and pushing $image in Azure Container Registry..."
+Assert-AzCommand -Arguments @(
+    'acr', 'build', '--registry', $registryName,
+    '--image', "operations-monitor:$ImageTag",
+    '--file', 'Dockerfile', '.',
+    '--output', 'none'
+)
+
+$gitSha = (& git rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0) {
+    throw 'Unable to read the current Git commit SHA.'
+}
+$bootstrapToken = if ($bootstrapNeeded) { New-BootstrapToken } else { '' }
+$deploymentParameters = [ordered]@{
+    appName = $AppName
+    registryName = $registryName
+    storageAccountName = $storageAccountName
+    environmentName = $environmentName
+    monitoringSubscriptionIds = @($MonitoringSubscriptionIds)
+    collectionIntervalMinutes = $CollectionIntervalMinutes
+    retentionDays = $RetentionDays
+    applicationImage = $image
+    appVersion = $ImageTag
+    gitSha = $gitSha
+    buildTimestamp = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    bootstrapAdminToken = $bootstrapToken
+}
+
+Write-Host 'Deploying the dashboard and scheduled collector...'
+Invoke-BicepDeployment -TargetResourceGroup $ResourceGroupName -Parameters $deploymentParameters
+
+$applicationUrl = Get-AzValue -Arguments @(
+    'containerapp', 'show', '--name', $AppName,
+    '--resource-group', $ResourceGroupName,
+    '--query', "properties.configuration.ingress.fqdn", '--output', 'tsv'
+)
+$applicationUrl = "https://$applicationUrl"
+if ($bootstrapNeeded) {
+    $plainPassword = ConvertTo-PlainText -Value $AdminPassword
+    try {
+        Invoke-Bootstrap `
+            -BaseUrl $applicationUrl `
+            -Token $bootstrapToken `
+            -Email $AdminEmail `
+            -DisplayName $AdminDisplayName `
+            -Password $plainPassword
+    }
+    finally {
+        $plainPassword = $null
+    }
+
+    Write-Host 'Removing the one-time bootstrap secret from the Container App...'
+    $deploymentParameters.bootstrapAdminToken = ''
+    Invoke-BicepDeployment -TargetResourceGroup $ResourceGroupName -Parameters $deploymentParameters
+}
+
+Write-Host ''
+Write-Host "Deployment complete: $applicationUrl"
+Write-Host "Collector job: $AppName-collector"
+Write-Host 'Monitoring continues on its schedule when the dashboard scales to zero.'
