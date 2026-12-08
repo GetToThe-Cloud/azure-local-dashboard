@@ -16,12 +16,72 @@ logger = logging.getLogger(__name__)
 
 DOCUMENTED_CLUSTER_METRICS = (
     "Percentage CPU",
+    "Percentage CPU Guest",
+    "Percentage CPU Host",
+    "Cluster node Memory Total",
+    "Cluster node Memory Available",
+    "Cluster node Memory Used",
+    "Percentage Memory",
+    "Percentage Memory Guest",
+    "Percentage Memory Host",
+    "Cluster node Csv cache Read Hit",
+    "Cluster node Csv cache Read Hit rate",
+    "Cluster node Csv cache Read Miss",
+    "Cluster node Storage Degraded",
+    "Physicaldisk Read Operations/Sec",
+    "Physicaldisk Write Operations/Sec",
+    "Physicaldisk Read and Write Operations/Sec",
+    "Physicaldisk Read Bytes/Sec",
+    "Physicaldisk Write Bytes/Sec",
+    "Physicaldisk Read and Write",
+    "Physicaldisk Latency Read",
+    "Physicaldisk Latency Write",
+    "Physicaldisk Latency Average",
+    "Physicaldisk Capacity Size Total",
+    "Physicaldisk Capacity Size Used",
     "Network In/Sec",
     "Network Out/Sec",
+    "Network Total/Sec",
+    "Netadapter Bandwidth Rdma Inbound",
+    "Netadapter Bandwidth Rdma Outbound",
+    "Netadapter Bandwidth Rdma Total",
+    "VHD Read Operations/Sec",
+    "VHD Write Operations/Sec",
+    "VHD Read and Write Operations/Sec",
+    "VHD Read Bytes/Sec",
+    "VHD Write Bytes/Sec",
+    "VHD Read and Write Bytes/Sec",
+    "VHD Latency Average",
+    "VHD Size Current",
+    "VHD Size Maximum",
+    "VM Percentage CPU",
+    "VM Memory Assigned",
+    "VM Memory Available",
+    "VM Memory Used",
+    "VM Memory Maximum",
+    "VM Memory Minimum",
+    "VM Memory Pressure",
+    "VM Memory Startup",
+    "VM Memory Total",
+    "VM network adapter Network In/Sec",
+    "VM network adapter Network Out/Sec",
+    "VM network adapter Network In and Out/Sec",
+    "Percentage GPU",
+    "Percentage GPU Memory",
+    "GPU Temperature",
+    "GPU Graphics Clock Speed",
+    "GPU Memory Clock speed",
     "Disk Read Bytes/Sec",
     "Disk Write Bytes/Sec",
     "Disk Read Operations/Sec",
     "Disk Write Operations/Sec",
+    "Disk Read and Write Operations/Sec",
+    "Disk Read and Write",
+    "Volume Latency Read",
+    "Volume Latency Write",
+    "Volume Latency Average",
+    "Volume Size Total",
+    "Volume Size Available",
     "Used Memory Bytes",
 )
 
@@ -193,6 +253,7 @@ def summarize_cluster(
     resource: dict[str, Any],
     last_collected_at: str | None,
     latest_metrics: dict[str, dict[str, Any]],
+    latest_metric_series: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Keep unknown values explicit; ARM resource shape alone does not prove health."""
     return {
@@ -213,13 +274,26 @@ def summarize_cluster(
         "last_successful_update_at": None,
         "last_collected_at": last_collected_at,
         "latest_metrics": latest_metrics,
+        "latest_metric_series": latest_metric_series or [],
+        "insights_status": "unconfigured",
+        "insights_reported_at": None,
+        "nodes": [],
+        "volumes": [],
+        "vm_states": None,
+        "insights_metrics": None,
     }
 
 
 def last_metric_values(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     latest: dict[str, dict[str, Any]] = {}
     for row in rows:
-        if row["aggregation"].casefold() != "average":
+        try:
+            dimensions = json.loads(row.get("dimensions_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(dimensions, dict) or any(
+            str(name).casefold() != "cluster" for name in dimensions
+        ):
             continue
         name = row["metric_name"]
         current = latest.get(name)
@@ -227,9 +301,35 @@ def last_metric_values(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             latest[name] = {
                 "value": row["value"],
                 "unit": row["unit"],
+                "aggregation": row["aggregation"],
                 "timestamp": row["timestamp"].isoformat().replace("+00:00", "Z"),
             }
     return latest
+
+
+def latest_metric_series(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    latest: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for row in rows:
+        dimensions_json = row.get("dimensions_json") or "{}"
+        key = (row["metric_name"], row["aggregation"], dimensions_json)
+        current = latest.get(key)
+        if current is None or row["timestamp"] > current["timestamp"]:
+            latest[key] = {
+                "metric_name": row["metric_name"],
+                "unit": row["unit"],
+                "aggregation": row["aggregation"],
+                "value": row["value"],
+                "timestamp": row["timestamp"].isoformat().replace("+00:00", "Z"),
+                "dimensions_json": dimensions_json,
+            }
+    return sorted(
+        latest.values(),
+        key=lambda item: (
+            item["metric_name"].casefold(),
+            item["dimensions_json"],
+            item["aggregation"].casefold(),
+        ),
+    )
 
 
 def documented_metric_names(definitions: list[Any]) -> list[tuple[str, str]]:
@@ -241,20 +341,11 @@ def documented_metric_names(definitions: list[Any]) -> list[tuple[str, str]]:
         if not name or name.casefold() not in supported:
             continue
         aggregations = [
-            str(getattr(item, "value", item)).split(".")[-1].title()
+            _aggregation_name(item)
             for item in (getattr(definition, "supported_aggregation_types", None) or [])
         ]
-        primary = (
-            str(
-                getattr(
-                    getattr(definition, "primary_aggregation_type", None),
-                    "value",
-                    getattr(definition, "primary_aggregation_type", None),
-                )
-                or ""
-            )
-            .split(".")[-1]
-            .title()
+        primary = _aggregation_name(
+            getattr(definition, "primary_aggregation_type", None)
         )
         aggregation = (
             primary
@@ -266,9 +357,15 @@ def documented_metric_names(definitions: list[Any]) -> list[tuple[str, str]]:
     return result
 
 
+def _aggregation_name(value: Any) -> str:
+    name = str(getattr(value, "value", value) or "").split(".")[-1].title()
+    return "Total" if name.casefold() == "sum" else name
+
+
 def metric_rows(
     cluster_id: str,
     metrics: list[Any],
+    requested_aggregation: str | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for metric in metrics:
@@ -286,7 +383,12 @@ def metric_rows(
                 timestamp = getattr(point, "time_stamp", None)
                 if timestamp is None:
                     continue
-                for aggregation in ("average", "minimum", "maximum", "total", "count"):
+                aggregations = (
+                    (requested_aggregation.casefold(),)
+                    if requested_aggregation
+                    else ("average", "minimum", "maximum", "total", "count")
+                )
+                for aggregation in aggregations:
                     value = getattr(point, aggregation, None)
                     if value is None:
                         continue

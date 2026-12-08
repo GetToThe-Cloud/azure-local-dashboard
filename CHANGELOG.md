@@ -2,6 +2,20 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Collection of the documented Azure Local metric catalog across node, drive, network, VHD, VM, and volume dimensions, intersected with live metric definitions.
+- Optional, workspace-scoped Azure Local Insights collection for documented node, VM-state, volume, and cluster event snapshots.
+- Dashboard node/volume/aggregate-VM views and dimension-aware metric series/history.
+
+### Changed
+
+- Cluster-level metric summaries no longer select arbitrary node/VM dimension values.
+- Dashboard collection failures are filtered by cluster authorization.
+- Deployment supports optional Log Analytics workspaces with workspace-scoped Log Analytics Reader role assignments.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added
@@ -16,5 +30,5 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Known limitations
 
-- Health, node/VM inventory and relationships, capacity, events, and Azure Local update state/history are not collected.
-- Log Analytics/Insights queries, backfill, a complete admin UI, Entra ID, password-reset email, private endpoints, real-Azure tests, and automated rollback are not implemented.
+- Insights is optional and requires prior DCR/agent configuration; full event/fault history, individual VM inventory, and backfill are not collected.
+- Azure Local update state/history, a complete admin UI, Entra ID, password-reset email, private endpoints, real-Azure tests, and automated rollback are not implemented.

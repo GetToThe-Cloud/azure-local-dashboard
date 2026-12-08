@@ -23,6 +23,9 @@ param buildTimestamp string = 'unknown'
 @description('Subscription IDs where the collector discovers Azure Local resources.')
 param monitoringSubscriptionIds array = []
 
+@description('Optional Log Analytics workspaces used by Azure Local Insights, with workspace_id and resource_id properties.')
+param logAnalyticsWorkspaces array = []
+
 @description('Scheduled collection interval. Azure Local Metrics are sampled on the platform cadence.')
 @minValue(1)
 @maxValue(60)
@@ -72,6 +75,10 @@ var baseEnv = [
   {
     name: 'AZURE_SUBSCRIPTIONS'
     value: join(monitoringSubscriptionIds, ',')
+  }
+  {
+    name: 'LOG_ANALYTICS_WORKSPACES'
+    value: string(logAnalyticsWorkspaces)
   }
   {
     name: 'COLLECTION_INTERVAL_MINUTES'
@@ -256,6 +263,20 @@ module readerRoles './modules/reader-role.bicep' = [
   }
 ]
 
+module logAnalyticsRoles './modules/log-analytics-reader-role.bicep' = [
+  for workspace in logAnalyticsWorkspaces: {
+    name: 'logs-${uniqueString(workspace.resource_id, appName)}'
+    scope: resourceGroup(
+      split(workspace.resource_id, '/')[2],
+      split(workspace.resource_id, '/')[4]
+    )
+    params: {
+      principalId: appIdentity.properties.principalId
+      workspaceName: split(workspace.resource_id, '/')[8]
+    }
+  }
+]
+
 resource managedEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   name: environmentName
   location: location
@@ -335,6 +356,7 @@ resource dashboard 'Microsoft.App/containerApps@2024-03-01' = if (!empty(applica
     tableDataRole
     acrPullRole
     readerRoles
+    logAnalyticsRoles
   ]
   tags: {
     application: 'azure-local-operations-monitor'
@@ -392,6 +414,7 @@ resource collectorJob 'Microsoft.App/jobs@2024-03-01' = if (!empty(applicationIm
     tableDataRole
     acrPullRole
     readerRoles
+    logAnalyticsRoles
   ]
   tags: {
     application: 'azure-local-operations-monitor'

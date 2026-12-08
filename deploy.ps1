@@ -5,6 +5,8 @@ param(
     [string] $Location,
     [string] $AppName = 'azure-local-ops',
     [string[]] $MonitoringSubscriptionIds = @(),
+    [string[]] $LogAnalyticsWorkspaceIds = @(),
+    [string[]] $LogAnalyticsWorkspaceResourceIds = @(),
     [int] $RetentionDays = 365,
     [int] $CollectionIntervalMinutes = 5,
     [string] $ImageTag = '0.1.0',
@@ -168,6 +170,28 @@ if (-not $ResourceGroupName -or -not $Location) {
 if ($MonitoringSubscriptionIds.Count -eq 0) {
     $MonitoringSubscriptionIds = @($SubscriptionId)
 }
+if ($LogAnalyticsWorkspaceIds.Count -ne $LogAnalyticsWorkspaceResourceIds.Count) {
+    throw 'Provide one Log Analytics workspace resource ID for every workspace ID.'
+}
+$logAnalyticsWorkspaces = @()
+$seenWorkspaceIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$seenWorkspaceResourceIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+for ($index = 0; $index -lt $LogAnalyticsWorkspaceIds.Count; $index++) {
+    $workspaceId = [Guid]::Parse($LogAnalyticsWorkspaceIds[$index]).ToString()
+    $resourceId = $LogAnalyticsWorkspaceResourceIds[$index].TrimEnd('/')
+    if ($resourceId -notmatch '^/subscriptions/([0-9a-f-]{36})/resourceGroups/([^/]+)/providers/Microsoft\.OperationalInsights/workspaces/([^/]+)$') {
+        throw 'Log Analytics workspace resource IDs must identify Microsoft.OperationalInsights/workspaces resources.'
+    }
+    $workspaceSubscription = [Guid]::Parse($Matches[1]).ToString()
+    if (-not $seenWorkspaceIds.Add($workspaceId) -or -not $seenWorkspaceResourceIds.Add($resourceId)) {
+        throw 'Log Analytics workspace IDs and resource IDs must not be duplicated.'
+    }
+    $logAnalyticsWorkspaces += [ordered]@{
+        workspace_id = $workspaceId
+        resource_id = $resourceId
+        subscription_id = $workspaceSubscription
+    }
+}
 if (-not (Test-Path 'infra/main.bicep') -or -not (Test-Path 'Dockerfile')) {
     throw 'Run deploy.ps1 from the repository root.'
 }
@@ -230,6 +254,7 @@ $baseParameters = [ordered]@{
     storageAccountName = $storageAccountName
     environmentName = $environmentName
     monitoringSubscriptionIds = @($MonitoringSubscriptionIds)
+    logAnalyticsWorkspaces = @($logAnalyticsWorkspaces)
     collectionIntervalMinutes = $CollectionIntervalMinutes
     retentionDays = $RetentionDays
     applicationImage = ''
@@ -258,6 +283,7 @@ $deploymentParameters = [ordered]@{
     storageAccountName = $storageAccountName
     environmentName = $environmentName
     monitoringSubscriptionIds = @($MonitoringSubscriptionIds)
+    logAnalyticsWorkspaces = @($logAnalyticsWorkspaces)
     collectionIntervalMinutes = $CollectionIntervalMinutes
     retentionDays = $RetentionDays
     applicationImage = $image

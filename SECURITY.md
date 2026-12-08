@@ -22,6 +22,8 @@ The authentication provider is replaceable through a Python protocol, but only l
 - `Platform Admin`, `Operations Admin`, `Operator`, and `Viewer` roles are represented in backend user records.
 - Cluster grants are exact ARM resource IDs. The dashboard, detail, and history endpoints check the grant server-side; inaccessible clusters return 404 to avoid confirming their existence.
 - The current deployment script grants the app identity subscription-level Reader on configured monitoring subscriptions. Remove subscriptions from configuration and role assignments when they are no longer monitored.
+- Optional Insights collection grants the app identity Log Analytics Reader at each configured workspace only. The collector uses read-only KQL against documented event IDs and does not create or modify workspaces, DCRs, or cluster resources. Workspace access-control mode and cross-subscription role assignment must be checked during deployment.
+- Dashboard collection failures are filtered by the caller's exact cluster grants; the Operations Admin collector endpoint remains restricted to that role.
 - No monitoring write/update API is implemented. Do not add update execution under this read-only application identity.
 
 ## Secrets and data
@@ -30,6 +32,7 @@ The authentication provider is replaceable through a Python protocol, but only l
 - ACR admin credentials are disabled. The managed identity has ACR Pull, Blob Data Contributor, and Table Data Contributor only at required resource scopes; subscription Reader is separate.
 - The only deployment secret is the temporary bootstrap token. Do not use a long-lived Azure client secret. Add Key Vault/private networking if other persistent secrets are introduced.
 - Audit events contain action, subject/actor IDs, timestamp, and source IP. Restrict access to the audit table and define an organization-specific audit retention policy.
+- Insights snapshots include node names, VM-state totals, volume labels/paths, health counts, and capacity. Limit workspace and dashboard access to authorized operators and apply the organization's Log Analytics ingestion and retention policies.
 - Local-development SQLite is not a production persistence option for a scale-to-zero or multi-replica deployment.
 - Azure Table records use ETags for concurrent updates; the initial admin record and bootstrap marker use an entity-group transaction within one partition. Auth records currently share a partition and require load testing for larger deployments.
 

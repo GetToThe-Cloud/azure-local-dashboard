@@ -12,11 +12,14 @@ from azure.identity import DefaultAzureCredential
 from azure.mgmt.monitor import MonitorManagementClient
 from azure.mgmt.resourcegraph import ResourceGraphClient
 from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
+from azure.monitor.query import LogsQueryClient
 
+from app.insights import InsightsQueryError, query_insights_events, snapshot_from_events
 from app.monitoring import (
     BlobMonitoringStore,
     documented_metric_names,
     last_metric_values,
+    latest_metric_series,
     metric_rows,
     summarize_cluster,
 )
@@ -29,6 +32,7 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 logger = logging.getLogger("azure_local_collector")
+METRIC_NAME_BATCH_SIZE = 20
 
 
 class CollectorAlreadyRunning(RuntimeError):
@@ -163,14 +167,15 @@ def query_cluster_metrics(
     rows: list[dict[str, Any]] = []
     timespan = f"{isoformat(start)}/{isoformat(end)}"
     for aggregation, names in grouped.items():
-        metrics = monitor.metrics.list(
-            resource_uri=cluster_id,
-            timespan=timespan,
-            interval=f"PT{interval_minutes}M",
-            metricnames=",".join(names),
-            aggregation=aggregation,
-        )
-        rows.extend(metric_rows(cluster_id, list(metrics.value)))
+        for offset in range(0, len(names), METRIC_NAME_BATCH_SIZE):
+            metrics = monitor.metrics.list(
+                resource_uri=cluster_id,
+                timespan=timespan,
+                interval=f"PT{interval_minutes}M",
+                metricnames=",".join(names[offset : offset + METRIC_NAME_BATCH_SIZE]),
+                aggregation=aggregation,
+            )
+            rows.extend(metric_rows(cluster_id, list(metrics.value), aggregation))
     return rows
 
 
@@ -201,6 +206,11 @@ def _collect_under_lease(
     completed_at = now.replace(second=0, microsecond=0)
     clusters: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
+    previous_summary = monitoring_store.read_summary()
+    previous_clusters = {
+        str(item.get("id", "")).casefold(): item
+        for item in previous_summary.get("clusters", [])
+    }
 
     monitor_clients: dict[str, MonitorManagementClient] = {}
     for resource in resources:
@@ -227,23 +237,25 @@ def _collect_under_lease(
             )
             monitoring_store.write_metrics(cluster_id, end, rows)
             advance_checkpoint(repository, cluster_id, end)
-            clusters.append(
-                summarize_cluster(
-                    resource,
-                    isoformat(end),
-                    last_metric_values(rows),
-                )
+            cluster_summary = summarize_cluster(
+                resource,
+                isoformat(end),
+                last_metric_values(rows),
+                latest_metric_series(rows),
             )
+            previous_cluster = previous_clusters.get(cluster_id.casefold(), {})
+            if config.log_analytics_workspaces:
+                preserve_previous_insights(cluster_summary, previous_cluster)
+            clusters.append(cluster_summary)
         except AzureError as error:
             error_code = getattr(error, "error", None)
             code = getattr(error_code, "code", None) or error.__class__.__name__
             logger.error("Collection failed for cluster %s: %s", cluster_id, code)
             failures.append({"cluster_id": cluster_id, "error": str(code)})
-            previous_summary = monitoring_store.read_summary()
             clusters.extend(
                 item
-                for item in previous_summary.get("clusters", [])
-                if item.get("id") == cluster_id
+                for item in [previous_clusters.get(cluster_id.casefold(), {})]
+                if item.get("id")
             )
         except (OSError, RuntimeError, ValueError) as error:
             logger.error(
@@ -252,18 +264,27 @@ def _collect_under_lease(
                 error.__class__.__name__,
             )
             failures.append({"cluster_id": cluster_id, "error": error.__class__.__name__})
-            previous_summary = monitoring_store.read_summary()
             clusters.extend(
                 item
-                for item in previous_summary.get("clusters", [])
-                if item.get("id") == cluster_id
+                for item in [previous_clusters.get(cluster_id.casefold(), {})]
+                if item.get("id")
             )
+
+    if config.log_analytics_workspaces:
+        _collect_insights(
+            credential,
+            config,
+            resources,
+            clusters,
+            failures,
+            lease,
+        )
 
     summary = {
         "generated_at": isoformat(now),
         "last_successful_collection": isoformat(completed_at)
         if not failures
-        else monitoring_store.read_summary().get("last_successful_collection"),
+        else previous_summary.get("last_successful_collection"),
         "collection_failures": failures,
         "clusters": clusters,
     }
@@ -275,6 +296,111 @@ def _collect_under_lease(
         len(failures),
     )
     return summary
+
+
+def preserve_previous_insights(
+    cluster_summary: dict[str, Any],
+    previous_cluster: dict[str, Any],
+) -> None:
+    for field in (
+        "insights_status",
+        "insights_reported_at",
+        "insights_event_timestamps",
+        "nodes",
+        "volumes",
+        "vm_states",
+        "insights_metrics",
+        "node_count",
+        "vm_count",
+        "running_vm_count",
+        "stopped_vm_count",
+        "total_storage_bytes",
+        "used_storage_bytes",
+        "active_errors",
+        "active_warnings",
+        "health_status",
+    ):
+        if field in previous_cluster:
+            cluster_summary[field] = previous_cluster[field]
+
+
+def _collect_insights(
+    credential: Any,
+    config: Settings,
+    resources: list[dict[str, Any]],
+    clusters: list[dict[str, Any]],
+    failures: list[dict[str, str]],
+    lease: CollectorLease,
+) -> None:
+    cluster_ids = [str(resource["id"]) for resource in resources]
+    events_by_cluster: dict[str, list[dict[str, Any]]] = {
+        cluster_id.casefold(): [] for cluster_id in cluster_ids
+    }
+    failed_clusters: set[str] = set()
+    successful_workspaces = 0
+    client = LogsQueryClient(credential)
+    try:
+        for workspace in config.log_analytics_workspaces:
+            lease.ensure_owned()
+            try:
+                rows = query_insights_events(client, workspace.workspace_id, cluster_ids)
+                successful_workspaces += 1
+            except (AzureError, InsightsQueryError) as error:
+                error_code = getattr(error, "code", None) or error.__class__.__name__
+                logger.error(
+                    "Insights collection failed for workspace %s: %s",
+                    workspace.resource_id,
+                    error_code,
+                )
+                failed_clusters.update(cluster_id.casefold() for cluster_id in cluster_ids)
+                continue
+            for row in rows:
+                resource_id = row.get("_ResourceId")
+                if isinstance(resource_id, str):
+                    events_by_cluster.setdefault(resource_id.casefold(), []).append(row)
+    finally:
+        client.close()
+
+    clusters_by_id = {str(item.get("id", "")).casefold(): item for item in clusters}
+    for cluster_id in cluster_ids:
+        lease.ensure_owned()
+        key = cluster_id.casefold()
+        cluster = clusters_by_id.get(key)
+        if cluster is None:
+            continue
+        rows = events_by_cluster.get(key, [])
+        if rows:
+            try:
+                cluster.update(snapshot_from_events(cluster_id, rows))
+            except InsightsQueryError as error:
+                logger.error("Insights payload was invalid for cluster %s", cluster_id)
+                _mark_insights_failed(cluster)
+                failures.append(
+                    {"cluster_id": cluster_id, "error": error.__class__.__name__}
+                )
+        elif successful_workspaces and key not in failed_clusters:
+            cluster.update(snapshot_from_events(cluster_id, []))
+        else:
+            _mark_insights_failed(cluster)
+        if key in failed_clusters:
+            failures.append({"cluster_id": cluster_id, "error": "InsightsQueryFailed"})
+
+
+def _mark_insights_failed(cluster: dict[str, Any]) -> None:
+    cluster["insights_status"] = "collection_failed"
+    cluster["health_status"] = "unknown"
+    for field in (
+        "node_count",
+        "vm_count",
+        "running_vm_count",
+        "stopped_vm_count",
+        "total_storage_bytes",
+        "used_storage_bytes",
+        "active_errors",
+        "active_warnings",
+        "insights_metrics",
+    ):
+        cluster[field] = None
 
 
 def main() -> int:

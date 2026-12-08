@@ -375,7 +375,11 @@ def create_app(
         return {
             "generated_at": summary.get("generated_at"),
             "last_successful_collection": summary.get("last_successful_collection"),
-            "collection_failures": summary.get("collection_failures", []),
+            "collection_failures": [
+                failure
+                for failure in summary.get("collection_failures", [])
+                if can_access_cluster(user, failure.get("cluster_id", ""))
+            ],
             "total_clusters": len(clusters),
             "health_counts": health_counts,
             "stale_clusters": sum(cluster_monitoring_state(item) == "stale" for item in clusters),
@@ -570,7 +574,11 @@ def create_app(
         return {
             "generated_at": summary.get("generated_at"),
             "last_successful_collection": summary.get("last_successful_collection"),
-            "collection_failures": summary.get("collection_failures", []),
+            "collection_failures": [
+                failure
+                for failure in summary.get("collection_failures", [])
+                if can_access_cluster(user, failure.get("cluster_id", ""))
+            ],
             "configured_subscriptions": len(config.subscriptions),
         }
 

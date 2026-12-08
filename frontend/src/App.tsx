@@ -42,6 +42,43 @@ type MetricValue = {
   value: number
   unit: string
   timestamp: string
+  aggregation?: string
+}
+
+type MetricSeries = MetricValue & {
+  metric_name: string
+  dimensions_json: string
+}
+
+type NodeSnapshot = {
+  name: string
+  health_status: string
+  status_codes: number[]
+  cpu_usage_percent: number | null
+  total_memory_bytes: number | null
+  used_memory_bytes: number | null
+  uptime_seconds: number | null
+  logical_processors: number | null
+  os_version: string | null
+}
+
+type VolumeSnapshot = {
+  id: string
+  name: string
+  path: string | null
+  health_status: string
+  total_bytes: number | null
+  used_bytes: number | null
+  iops: number | null
+  throughput_bytes_per_second: number | null
+  average_latency_seconds: number | null
+}
+
+type VmStates = Record<string, number>
+
+type InsightsMetrics = {
+  cpu_usage_percent: number | null
+  used_memory_bytes: number | null
 }
 
 type Cluster = {
@@ -64,6 +101,14 @@ type Cluster = {
   last_successful_update_at: string | null
   last_collected_at: string | null
   latest_metrics: Record<string, MetricValue>
+  latest_metric_series?: MetricSeries[]
+  insights_status?: 'available' | 'no_data' | 'unconfigured' | 'collection_failed' | string
+  insights_reported_at?: string | null
+  insights_event_timestamps?: Record<string, string>
+  nodes?: NodeSnapshot[]
+  volumes?: VolumeSnapshot[]
+  vm_states?: VmStates | null
+  insights_metrics?: InsightsMetrics | null
 }
 
 type DashboardData = {
@@ -88,6 +133,7 @@ type HistoryRecord = {
   unit: string
   aggregation: string
   value: number
+  dimensions_json: string
 }
 
 type ApiError = Error & { status?: number }
@@ -557,8 +603,10 @@ function StatCard({
 }
 
 function ClusterCard({ cluster, onClick }: { cluster: Cluster; onClick: () => void }) {
-  const cpu = cluster.latest_metrics['Percentage CPU']
-  const memory = cluster.latest_metrics['Used Memory Bytes']
+  const cpu = cluster.insights_metrics?.cpu_usage_percent
+    ?? cluster.latest_metrics['Percentage CPU']?.value
+  const memory = cluster.insights_metrics?.used_memory_bytes
+    ?? cluster.latest_metrics['Used Memory Bytes']?.value
   const monitorState = monitoringState(cluster.last_collected_at)
 
   return (
@@ -576,12 +624,18 @@ function ClusterCard({ cluster, onClick }: { cluster: Cluster; onClick: () => vo
         <span className={`monitor-badge monitor-${monitorState}`}>
           <span className="small-dot" /> {monitorState === 'stale' ? 'Stale monitoring' : 'Monitoring current'}
         </span>
+        <span className="cluster-alert-count alert-critical">
+          Critical alerts {formatOptional(cluster.active_errors)}
+        </span>
+        <span className="cluster-alert-count alert-warning">
+          Warnings {formatOptional(cluster.active_warnings)}
+        </span>
       </div>
       <div className="cluster-metrics">
         <MetricCell label="Nodes" value={formatOptional(cluster.node_count)} />
         <MetricCell label="VMs" value={formatOptional(cluster.vm_count)} />
-        <MetricCell label="CPU" value={cpu ? `${cpu.value.toFixed(1)}%` : '—'} />
-        <MetricCell label="Memory" value={memory ? formatBytes(memory.value) : '—'} />
+        <MetricCell label="CPU" value={cpu === null || cpu === undefined ? '—' : `${cpu.toFixed(1)}%`} />
+        <MetricCell label="Memory" value={memory === null || memory === undefined ? '—' : formatBytes(memory)} />
       </div>
       <div className="card-footer">
         <span className="update-status"><CircleHelp size={13} /> Update status unavailable</span>
@@ -602,13 +656,19 @@ function ClusterDetail({
   historyUnavailable: boolean
   onBack: () => void
 }) {
-  const cpuHistory = history
-    .filter((record) => record.metric_name === 'Percentage CPU' && record.aggregation === 'Average')
-    .map((record) => ({
-      time: new Date(record.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      value: record.value,
-      timestamp: record.timestamp,
-    }))
+  const cpuHistory = buildCpuHistory(history)
+  const latestMetricSeries = cluster.latest_metric_series ?? []
+  const nodes = cluster.nodes ?? []
+  const volumes = cluster.volumes ?? []
+  const hasInsightsSnapshot = ['available', 'stale'].includes(cluster.insights_status ?? '')
+    || (cluster.insights_status === 'collection_failed' && Boolean(cluster.insights_reported_at))
+  const metricSeries: MetricSeries[] = latestMetricSeries.length
+    ? latestMetricSeries
+    : Object.entries(cluster.latest_metrics).map(([metric_name, metric]) => ({
+        ...metric,
+        metric_name,
+        dimensions_json: '{}',
+      }))
 
   return (
     <>
@@ -640,25 +700,25 @@ function ClusterDetail({
         </TabsList>
         <TabsContent value="overview">
           <div className="detail-grid">
-            <DetailCard icon={<Activity size={17} />} label="Health" value={capitalize(cluster.health_status)} note="No health state is inferred from resource presence." />
-            <DetailCard icon={<Server size={17} />} label="Nodes" value={formatOptional(cluster.node_count)} note="Node inventory is not available in the collected resource data." />
-            <DetailCard icon={<Cpu size={17} />} label="Virtual machines" value={formatOptional(cluster.vm_count)} note="VM association data is not available." />
-            <DetailCard icon={<HardDrive size={17} />} label="Storage" value={formatOptionalBytes(cluster.used_storage_bytes)} note="Capacity metrics are not available." />
+            <DetailCard icon={<Activity size={17} />} label="Health" value={capitalize(cluster.health_status)} note={hasInsightsSnapshot ? 'Reported by Azure Local Insights events.' : 'No health state is inferred from resource presence.'} />
+            <DetailCard icon={<Server size={17} />} label="Nodes" value={formatOptional(cluster.node_count)} note={hasInsightsSnapshot ? 'Reported by Azure Local Insights event 3000.' : 'Configure Azure Local Insights for node data.'} />
+            <DetailCard icon={<Cpu size={17} />} label="Virtual machines" value={formatOptional(cluster.vm_count)} note={cluster.vm_states ? 'State totals from event 3003; per-VM inventory is not provided.' : 'Configure Azure Local Insights for VM state totals.'} />
+            <DetailCard icon={<HardDrive size={17} />} label="Storage used" value={formatOptionalBytes(cluster.used_storage_bytes)} note={hasInsightsSnapshot ? 'Reported by Azure Local Insights cluster and volume events.' : 'Configure Azure Local Insights for capacity data.'} />
           </div>
           <div className="detail-panel">
             <div className="panel-title-row">
-              <div><h2>Latest platform metrics</h2><p>Only metrics returned by Azure Monitor are shown.</p></div>
+              <div><h2>Latest platform metric series</h2><p>Azure Monitor dimensions are kept separate; cluster values are not inferred from node or VM series.</p></div>
               <span className="timestamp-label">Collected {formatDate(cluster.last_collected_at)}</span>
             </div>
-            {Object.entries(cluster.latest_metrics).length === 0 ? (
+            {metricSeries.length === 0 ? (
               <div className="inline-empty"><CircleHelp size={17} /> No supported metric values were returned for this cluster.</div>
             ) : (
               <div className="metric-list">
-                {Object.entries(cluster.latest_metrics).map(([name, metric]) => (
-                  <div className="metric-row" key={name}>
-                    <span>{name}</span>
+                {metricSeries.map((metric) => (
+                  <div className="metric-row" key={`${metric.metric_name}:${metric.dimensions_json}`}>
+                    <span>{metric.metric_name}<small className="metric-dimensions">{dimensionsLabel(metric.dimensions_json)}</small></span>
                     <strong>{formatMetric(metric)}</strong>
-                    <small>{formatDate(metric.timestamp)}</small>
+                    <small>{metric.aggregation || 'Observed'} · {formatDate(metric.timestamp)}</small>
                   </div>
                 ))}
               </div>
@@ -668,42 +728,132 @@ function ClusterDetail({
         <TabsContent value="history">
           <div className="detail-panel chart-panel">
             <div className="panel-title-row">
-              <div><h2>CPU utilization</h2><p>Azure Monitor values for the previous 24 hours, when available.</p></div>
+              <div><h2>CPU series by dimension</h2><p>Each line preserves its Azure Monitor dimension and aggregation for the previous 24 hours.</p></div>
               <span className="range-chip">24 hours</span>
             </div>
             {historyUnavailable ? (
               <div className="inline-empty"><CircleHelp size={17} /> Historical storage is not configured or could not be queried.</div>
-            ) : cpuHistory.length === 0 ? (
+            ) : cpuHistory.data.length === 0 ? (
               <div className="chart-empty"><Activity size={21} /><span>No CPU history is available for this period.</span></div>
             ) : (
               <div className="chart-wrap">
                 <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={cpuHistory}>
+                  <LineChart data={cpuHistory.data}>
                     <CartesianGrid strokeDasharray="3 5" vertical={false} stroke="var(--chart-grid)" />
                     <XAxis dataKey="time" tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 11 }} />
                     <YAxis domain={[0, 100]} tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 11 }} tickFormatter={(value: number) => `${value}%`} />
                     <Tooltip
                       contentStyle={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 9, color: 'var(--text)' }}
                       labelStyle={{ color: 'var(--muted)' }}
-                      formatter={(value) => [`${Number(value).toFixed(2)}%`, 'CPU']}
+                      formatter={(value, name) => [`${Number(value).toFixed(2)}%`, String(name)]}
                     />
-                    <Line type="monotone" dataKey="value" stroke="var(--accent)" strokeWidth={2} dot={false} activeDot={{ r: 4 }} />
+                    {cpuHistory.series.map((series, index) => (
+                      <Line
+                        key={series.key}
+                        type="monotone"
+                        dataKey={series.key}
+                        name={series.label}
+                        stroke={CHART_COLORS[index % CHART_COLORS.length]}
+                        strokeWidth={2}
+                        dot={false}
+                        activeDot={{ r: 4 }}
+                      />
+                    ))}
                   </LineChart>
                 </ResponsiveContainer>
+                <div className="chart-legend">
+                  {cpuHistory.series.map((series, index) => (
+                    <span key={series.key}>
+                      <i style={{ backgroundColor: CHART_COLORS[index % CHART_COLORS.length] }} />
+                      {series.label}
+                    </span>
+                  ))}
+                </div>
               </div>
             )}
           </div>
         </TabsContent>
         <TabsContent value="inventory">
-          <div className="detail-panel unavailable-panel">
-            <div className="unavailable-icon"><Network size={19} /></div>
-            <h2>Inventory details are not yet available</h2>
-            <p>
-              The collector currently discovers Azure Local cluster resources and platform metrics.
-              It does not infer node or VM relationships by matching names. Inventory appears only
-              after an exact supported Azure resource relationship is configured.
-            </p>
-          </div>
+          {!hasInsightsSnapshot ? (
+            <div className="detail-panel unavailable-panel">
+              <div className="unavailable-icon"><Network size={19} /></div>
+              <h2>Azure Local Insights data is unavailable</h2>
+              <p>
+                {cluster.insights_status === 'collection_failed'
+                  ? 'The configured Log Analytics query failed. No previous Insights snapshot is available.'
+                  : cluster.insights_status === 'no_data'
+                    ? 'No supported Insights events were returned in the last two hours. Check the cluster Insights and data collection rule configuration.'
+                    : 'Configure an Insights-enabled Log Analytics workspace to collect node, VM-state, and volume snapshots.'}
+              </p>
+            </div>
+          ) : (
+            <div className="inventory-panels">
+              {cluster.insights_status === 'stale' && (
+                <div className="inline-empty">
+                  Insights data is stale; health is shown as unknown. Last event: {formatDate(cluster.insights_reported_at ?? null)}.
+                </div>
+              )}
+              {cluster.insights_status === 'collection_failed' && (
+                <div className="inline-empty">
+                  The latest Log Analytics query failed. Showing the last received snapshot; aggregate health and totals are unknown. Last event: {formatDate(cluster.insights_reported_at ?? null)}.
+                </div>
+              )}
+              <div className="detail-panel">
+                <div className="panel-title-row">
+                  <div><h2>Nodes</h2><p>Latest server snapshot from event 3000.</p></div>
+                  <span className="timestamp-label">Reported {snapshotTimestampLabel(cluster.insights_event_timestamps?.['3000'])}</span>
+                </div>
+                {nodes.length === 0 ? (
+                  <div className="inline-empty">No node records were present in the latest snapshot.</div>
+                ) : (
+                  <div className="inventory-table">
+                    <div className="inventory-row inventory-heading"><span>Node</span><span>Health</span><span>CPU</span><span>Memory</span><span>Uptime</span></div>
+                    {nodes.map((node) => (
+                      <div className="inventory-row" key={node.name}>
+                        <span><strong>{node.name}</strong><small>{node.os_version || 'OS version unavailable'}</small></span>
+                        <StatusBadge status={freshHealthStatus(cluster.insights_event_timestamps?.['3000'], node.health_status)} />
+                        <span>{node.cpu_usage_percent === null ? '—' : `${node.cpu_usage_percent}%`}</span>
+                        <span>{formatOptionalBytes(node.used_memory_bytes)} / {formatOptionalBytes(node.total_memory_bytes)}</span>
+                        <span>{formatUptime(node.uptime_seconds)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <div className="detail-panel">
+                <div className="panel-title-row"><div><h2>Virtual machine states</h2><p>Aggregate state counts from event 3003; individual VMs are not identified by this event.</p><p>Reported {snapshotTimestampLabel(cluster.insights_event_timestamps?.['3003'])}</p></div></div>
+                {cluster.vm_states ? (
+                  <div className="state-counts">
+                    {Object.entries(cluster.vm_states).map(([state, count]) => (
+                      <MetricCell key={state} label={capitalize(state)} value={formatOptional(count)} />
+                    ))}
+                  </div>
+                ) : <div className="inline-empty">No VM state totals were present in the latest snapshot.</div>}
+              </div>
+              <div className="detail-panel">
+                <div className="panel-title-row">
+                  <div><h2>Volumes</h2><p>Latest storage snapshot from event 3002. Reported {snapshotTimestampLabel(cluster.insights_event_timestamps?.['3002'])}</p></div>
+                </div>
+                {volumes.length === 0 ? (
+                  <div className="inline-empty">No volume records were present in the latest snapshot.</div>
+                ) : (
+                  <div className="inventory-table volume-table">
+                    <div className="inventory-row inventory-heading"><span>Volume</span><span>Health</span><span>Used / total</span><span>IOPS</span><span>Throughput</span><span>Average latency</span></div>
+                    {volumes.map((volume) => (
+                      <div className="inventory-row" key={volume.id}>
+                        <span><strong>{volume.name}</strong><small>{volume.path || 'Path unavailable'}</small></span>
+                        <StatusBadge status={freshHealthStatus(cluster.insights_event_timestamps?.['3002'], volume.health_status)} />
+                        <span>{formatOptionalBytes(volume.used_bytes)} / {formatOptionalBytes(volume.total_bytes)}</span>
+                        <span>{volume.iops === null ? '—' : formatOptional(volume.iops)}</span>
+                        <span>{volume.throughput_bytes_per_second === null ? '—' : `${formatOptional(volume.throughput_bytes_per_second)} B/s`}</span>
+                        <span>{volume.average_latency_seconds === null ? '—' : `${(volume.average_latency_seconds * 1000).toFixed(2)} ms`}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </TabsContent>
         <TabsContent value="updates">
           <div className="detail-panel unavailable-panel">
@@ -841,6 +991,79 @@ function LoadingCards() {
   return <div className="cluster-grid">{[1, 2, 3].map((item) => <div className="cluster-skeleton" key={item} />)}</div>
 }
 
+const CHART_COLORS = ['#2f81f7', '#3fb950', '#d29922', '#a371f7', '#f85149', '#39c5cf']
+const INSIGHTS_FRESHNESS_MS = 90 * 60 * 1000
+
+function dimensionsLabel(raw: string) {
+  try {
+    const dimensions = JSON.parse(raw) as Record<string, unknown>
+    const entries = Object.entries(dimensions)
+    return entries.length
+      ? entries.map(([name, value]) => `${name}: ${String(value)}`).join(' · ')
+      : 'Cluster-level'
+  } catch {
+    return 'Dimensions unavailable'
+  }
+}
+
+function buildCpuHistory(history: HistoryRecord[]) {
+  const seriesByDimensions = new Map<string, { key: string; label: string }>()
+  const dataByTimestamp = new Map<string, Record<string, string | number>>()
+  for (const record of history) {
+    if (
+      record.metric_name !== 'Percentage CPU'
+      || !['Average', 'Maximum'].includes(record.aggregation)
+    ) continue
+    const dimensions = record.dimensions_json || '{}'
+    const seriesId = `${dimensions}\u001f${record.aggregation}`
+    let series = seriesByDimensions.get(seriesId)
+    if (!series) {
+      series = {
+        key: `series_${seriesByDimensions.size}`,
+        label: `${dimensionsLabel(dimensions)} · ${record.aggregation}`,
+      }
+      seriesByDimensions.set(seriesId, series)
+    }
+    let point = dataByTimestamp.get(record.timestamp)
+    if (!point) {
+      point = {
+        time: new Date(record.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      }
+      dataByTimestamp.set(record.timestamp, point)
+    }
+    point[series.key] = record.value
+  }
+  return {
+    series: [...seriesByDimensions.values()],
+    data: [...dataByTimestamp.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([, point]) => point),
+  }
+}
+
+function formatUptime(value: number | null) {
+  if (value === null) return '—'
+  const days = Math.floor(value / 86400)
+  const hours = Math.floor((value % 86400) / 3600)
+  return days ? `${days}d ${hours}h` : `${hours}h`
+}
+
+function snapshotTimestampLabel(value: string | undefined) {
+  if (!value) return 'Not reported'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return 'Not reported'
+  return `${formatDate(value)}${snapshotIsStale(value) ? ' · stale' : ''}`
+}
+
+function freshHealthStatus(timestamp: string | undefined, status: string) {
+  return snapshotIsStale(timestamp) ? 'unknown' : status
+}
+
+function snapshotIsStale(timestamp: string | undefined) {
+  const timestampMs = timestamp ? Date.parse(timestamp) : Number.NaN
+  return !Number.isFinite(timestampMs) || Date.now() - timestampMs > INSIGHTS_FRESHNESS_MS
+}
+
 function unique(values: (string | null)[]) {
   return [...new Set(values.filter((value): value is string => Boolean(value)))].sort()
 }
@@ -854,8 +1077,8 @@ function formatOptional(value: number | null | undefined) {
   return value === null || value === undefined ? '—' : new Intl.NumberFormat().format(value)
 }
 
-function formatOptionalBytes(value: number | null) {
-  return value === null ? '—' : formatBytes(value)
+function formatOptionalBytes(value: number | null | undefined) {
+  return value === null || value === undefined ? '—' : formatBytes(value)
 }
 
 function formatBytes(value: number) {

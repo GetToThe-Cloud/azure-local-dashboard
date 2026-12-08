@@ -103,6 +103,10 @@ def test_cluster_permissions_filter_aggregates_and_detail_reads(client: TestClie
             "vm_count": None,
         },
     ]
+    monitoring_store.summary["collection_failures"] = [
+        {"cluster_id": monitoring_store.summary["clusters"][0]["id"], "error": "MonitorError"},
+        {"cluster_id": monitoring_store.summary["clusters"][1]["id"], "error": "MonitorError"},
+    ]
     assert client.get("/api/dashboard").json()["total_vms"] is None
     token = client.cookies["ops_csrf"]
     create = client.post(
@@ -133,6 +137,12 @@ def test_cluster_permissions_filter_aggregates_and_detail_reads(client: TestClie
     assert [cluster["name"] for cluster in dashboard.json()["clusters"]] == ["visible"]
     assert dashboard.json()["total_clusters"] == 1
     assert dashboard.json()["total_vms"] == 2
+    assert dashboard.json()["collection_failures"] == [
+        {
+            "cluster_id": monitoring_store.summary["clusters"][0]["id"],
+            "error": "MonitorError",
+        }
+    ]
     hidden = client.get(
         "/api/cluster",
         params={
