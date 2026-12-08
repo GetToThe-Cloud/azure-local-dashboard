@@ -1,0 +1,805 @@
+from __future__ import annotations
+
+import hmac
+import logging
+import secrets
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.monitoring import BlobMonitoringStore, HistoryUnavailable
+from app.repository import (
+    StateRepository,
+    create_repository,
+    retry_update,
+)
+from app.security import (
+    SESSION_TTL,
+    AuthenticationProvider,
+    LocalAccountProvider,
+    check_csrf,
+    create_session,
+    digest,
+    hash_password,
+    isoformat,
+    new_reset_token,
+    new_user,
+    normalize_email,
+    parse_datetime,
+    user_key,
+    utc_now,
+)
+from app.settings import Settings
+
+logger = logging.getLogger(__name__)
+ROLES = {"Platform Admin", "Operations Admin", "Operator", "Viewer"}
+MAX_LOGIN_ATTEMPTS_PER_MINUTE = 10
+MAX_FAILED_PASSWORDS = 5
+LOCKOUT_DURATION = timedelta(minutes=15)
+STALE_AFTER = timedelta(minutes=15)
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class LoginBody(StrictModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class BootstrapBody(LoginBody):
+    display_name: str = Field(min_length=1, max_length=120)
+    bootstrap_token: str = Field(min_length=1, max_length=512)
+
+
+class CreateUserBody(StrictModel):
+    email: str = Field(min_length=3, max_length=254)
+    display_name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=12, max_length=128)
+    role: str
+    cluster_permissions: list[str] = Field(default_factory=list, max_length=500)
+
+
+class UpdateUserBody(StrictModel):
+    role: str | None = None
+    cluster_permissions: list[str] | None = Field(default=None, max_length=500)
+    enabled: bool | None = None
+
+
+class ResetPasswordBody(StrictModel):
+    token: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=12, max_length=128)
+
+
+def create_app(
+    settings: Settings | None = None,
+    repository: StateRepository | None = None,
+    blob_store: BlobMonitoringStore | None = None,
+    authentication_provider: AuthenticationProvider | None = None,
+) -> FastAPI:
+    config = settings or Settings.from_env()
+    config.validate_runtime()
+    state_repository = repository or create_repository(config.database_path, config.table_endpoint)
+    monitoring_store = blob_store or BlobMonitoringStore(
+        config.blob_endpoint,
+        config.metric_container,
+        config.summary_container,
+    )
+    auth_provider = authentication_provider or LocalAccountProvider()
+
+    app = FastAPI(
+        title="Azure Local Operations Monitor",
+        version=config.app_version,
+        docs_url="/api/docs" if not config.production else None,
+        redoc_url=None,
+    )
+    app.state.settings = config
+    app.state.repository = state_repository
+    app.state.monitoring_store = monitoring_store
+
+    @app.get("/api/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/api/version")
+    def version() -> dict[str, str]:
+        return {
+            "version": config.app_version,
+            "commit": config.git_sha,
+            "build_timestamp": config.build_timestamp,
+        }
+
+    @app.get("/api/auth/status")
+    def auth_status() -> dict[str, bool]:
+        initialized = state_repository.get("bootstrap") is not None
+        return {
+            "bootstrap_available": bool(config.bootstrap_admin_token) and not initialized,
+            "bootstrap_initialized": initialized,
+        }
+
+    @app.get("/api/auth/csrf")
+    def csrf_token(response: Response) -> dict[str, str]:
+        token = secrets.token_urlsafe(32)
+        response.set_cookie(
+            csrf_cookie_name(config),
+            token,
+            httponly=False,
+            secure=config.secure_cookies,
+            samesite="lax",
+            path="/",
+            max_age=3600,
+        )
+        return {"csrf_token": token}
+
+    @app.post("/api/auth/bootstrap")
+    def bootstrap(
+        body: BootstrapBody,
+        request: Request,
+        response: Response,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, Any]:
+        check_request_origin(request, config)
+        validate_csrf(request, csrf_header, config)
+        if not config.bootstrap_admin_token:
+            raise HTTPException(
+                status_code=503,
+                detail="Administrator bootstrap is not configured",
+            )
+        if not hmac.compare_digest(body.bootstrap_token, config.bootstrap_admin_token):
+            raise HTTPException(status_code=401, detail="Invalid bootstrap token")
+        if state_repository.get("bootstrap") is not None:
+            raise HTTPException(status_code=409, detail="Administrator is already configured")
+        try:
+            user = new_user(
+                body.email,
+                body.display_name,
+                body.password,
+                "Platform Admin",
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if not state_repository.bootstrap_admin(user["id"], user):
+            raise HTTPException(status_code=409, detail="Administrator is already configured")
+        append_audit(
+            state_repository,
+            request,
+            "auth.bootstrap",
+            user["id"],
+            config,
+        )
+        establish_session(state_repository, user, response, config)
+        return {"user": public_user(user)}
+
+    @app.post("/api/auth/login")
+    def login(
+        body: LoginBody,
+        request: Request,
+        response: Response,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, Any]:
+        check_request_origin(request, config)
+        validate_csrf(request, csrf_header, config)
+        normalized_email = normalize_email(body.email)
+        email_hash = user_key(normalized_email)
+        source_ip = request.client.host if request.client else "unknown"
+        if not consume_login_limit(
+            state_repository,
+            digest(f"login-ip:{source_ip}"),
+        ):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many sign-in attempts. Try again in one minute.",
+                headers={"Retry-After": "60"},
+            )
+
+        record = state_repository.get(f"user:{email_hash}")
+        user = record[0] if record else None
+        password_matches = auth_provider.authenticate(
+            normalized_email,
+            body.password,
+            user,
+        )
+        now = utc_now()
+        locked = bool(
+            user and user.get("locked_until") and parse_datetime(user["locked_until"]) > now
+        )
+        if not user or not password_matches or not user["enabled"] or locked:
+            if user and not locked:
+                update_failed_login(state_repository, email_hash)
+            append_audit(
+                state_repository,
+                request,
+                "auth.login_failed",
+                email_hash,
+                config,
+            )
+            raise HTTPException(status_code=401, detail="Invalid email or password")
+
+        updated = retry_update(
+            state_repository,
+            f"user:{email_hash}",
+            lambda value: {**value, "failed_attempts": 0, "locked_until": None},
+        )
+        if updated is None:
+            raise HTTPException(status_code=401, detail="Invalid email or password")
+        append_audit(
+            state_repository,
+            request,
+            "auth.login_succeeded",
+            updated["id"],
+            config,
+        )
+        establish_session(state_repository, updated, response, config)
+        return {
+            "user": public_user(updated),
+            "force_password_reset": updated.get("force_password_reset", False),
+        }
+
+    @app.get("/api/auth/session")
+    def get_current_session(request: Request) -> dict[str, Any]:
+        session, user = authenticated(request, state_repository, config)
+        return {
+            "user": public_user(user),
+            "force_password_reset": user.get("force_password_reset", False),
+            "expires_at": session["expires_at"],
+        }
+
+    @app.post("/api/auth/logout")
+    def logout(
+        request: Request,
+        response: Response,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, bool]:
+        session, user = authenticated(request, state_repository, config)
+        validate_csrf(request, csrf_header, config, session)
+        token = request.cookies.get(session_cookie_name(config))
+        if token:
+            state_repository.delete(f"session:{digest(token)}")
+        append_audit(state_repository, request, "auth.logout", user["id"], config)
+        response.delete_cookie(
+            session_cookie_name(config),
+            secure=config.secure_cookies,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+        response.delete_cookie(
+            csrf_cookie_name(config),
+            secure=config.secure_cookies,
+            samesite="lax",
+            path="/",
+        )
+        return {"logged_out": True}
+
+    @app.post("/api/auth/reset-password")
+    def reset_password(
+        body: ResetPasswordBody,
+        request: Request,
+        response: Response,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, bool]:
+        check_request_origin(request, config)
+        validate_csrf(request, csrf_header, config)
+        reset_key = f"reset:{digest(body.token)}"
+        reset_record = state_repository.get(reset_key)
+        if not reset_record:
+            raise HTTPException(status_code=400, detail="Reset token is invalid or expired")
+        reset, _ = reset_record
+        if parse_datetime(reset["expires_at"]) <= utc_now():
+            state_repository.delete(reset_key)
+            raise HTTPException(status_code=400, detail="Reset token is invalid or expired")
+        try:
+            password_hash = hash_password(body.new_password)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        user_record = state_repository.get(f"user:{reset['user_id']}")
+        if not user_record:
+            state_repository.delete(reset_key)
+            raise HTTPException(status_code=400, detail="Reset token is invalid or expired")
+        user, version = user_record
+        user.update(
+            password_hash=password_hash,
+            force_password_reset=False,
+            failed_attempts=0,
+            locked_until=None,
+        )
+        if not state_repository.compare_and_swap(f"user:{reset['user_id']}", user, version):
+            raise HTTPException(
+                status_code=409,
+                detail="Account changed during reset. Request a new reset token.",
+            )
+        state_repository.delete(reset_key)
+        revoke_sessions(state_repository, reset["user_id"])
+        append_audit(
+            state_repository,
+            request,
+            "auth.password_reset",
+            reset["user_id"],
+            config,
+        )
+        response.delete_cookie(
+            session_cookie_name(config),
+            secure=config.secure_cookies,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+        return {"password_updated": True}
+
+    @app.get("/api/dashboard")
+    def dashboard(
+        request: Request,
+        subscription: str | None = None,
+        resource_group: str | None = None,
+        cluster: str | None = None,
+        health: str | None = None,
+    ) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_usable_account(user)
+        summary = monitoring_store.read_summary()
+        clusters = [
+            item
+            for item in summary.get("clusters", [])
+            if can_access_cluster(user, item.get("id", ""))
+        ]
+        if subscription:
+            clusters = [item for item in clusters if item.get("subscription_id") == subscription]
+        if resource_group:
+            clusters = [
+                item
+                for item in clusters
+                if (item.get("resource_group") or "").casefold() == resource_group.casefold()
+            ]
+        if cluster:
+            clusters = [item for item in clusters if cluster.casefold() in item["name"].casefold()]
+        if health:
+            clusters = [
+                item
+                for item in clusters
+                if cluster_monitoring_state(item) == health.casefold()
+                or item.get("health_status", "unknown").casefold() == health.casefold()
+            ]
+        health_counts = {
+            status: sum(
+                item.get("health_status", "unknown").casefold() == status for item in clusters
+            )
+            for status in ("healthy", "warning", "critical", "unknown")
+        }
+        return {
+            "generated_at": summary.get("generated_at"),
+            "last_successful_collection": summary.get("last_successful_collection"),
+            "collection_failures": summary.get("collection_failures", []),
+            "total_clusters": len(clusters),
+            "health_counts": health_counts,
+            "stale_clusters": sum(cluster_monitoring_state(item) == "stale" for item in clusters),
+            "total_vms": sum_nullable(item.get("vm_count") for item in clusters),
+            "running_vms": sum_nullable(item.get("running_vm_count") for item in clusters),
+            "stopped_vms": sum_nullable(item.get("stopped_vm_count") for item in clusters),
+            "total_storage_bytes": sum_nullable(
+                item.get("total_storage_bytes") for item in clusters
+            ),
+            "used_storage_bytes": sum_nullable(item.get("used_storage_bytes") for item in clusters),
+            "clusters": clusters,
+        }
+
+    @app.get("/api/cluster")
+    def cluster_details(request: Request, cluster_id: str = Query(min_length=1)) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_usable_account(user)
+        summary = monitoring_store.read_summary()
+        for item in summary.get("clusters", []):
+            if (
+                str(item.get("id", "")).casefold() == cluster_id.casefold()
+                and can_access_cluster(user, cluster_id)
+            ):
+                return item
+        raise HTTPException(status_code=404, detail="Cluster not found")
+
+    @app.get("/api/history")
+    def cluster_history(
+        request: Request,
+        cluster_id: Annotated[str, Query(min_length=1)],
+        start: Annotated[datetime, Query()],
+        end: Annotated[datetime, Query()],
+    ) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_usable_account(user)
+        if not can_access_cluster(user, cluster_id):
+            raise HTTPException(status_code=404, detail="Cluster not found")
+        try:
+            records = monitoring_store.query_history(cluster_id, start, end)
+        except HistoryUnavailable as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return {
+            "cluster_id": cluster_id,
+            "start": start.astimezone(UTC),
+            "end": end.astimezone(UTC),
+            "records": records,
+        }
+
+    @app.get("/api/admin/users")
+    def list_users(request: Request) -> list[dict[str, Any]]:
+        _, user = authenticated(request, state_repository, config)
+        require_role(user, "Platform Admin")
+        return [public_user(item, include_email=True) for item in state_repository.list_users()]
+
+    @app.post("/api/admin/users", status_code=201)
+    def create_user(
+        body: CreateUserBody,
+        request: Request,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, Any]:
+        _, actor = authenticated(request, state_repository, config)
+        require_role(actor, "Platform Admin")
+        validate_csrf(request, csrf_header, config)
+        validate_role(body.role)
+        try:
+            user = new_user(
+                body.email,
+                body.display_name,
+                body.password,
+                body.role,
+                body.cluster_permissions,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if not state_repository.create(f"user:{user['id']}", user):
+            raise HTTPException(status_code=409, detail="An account with this email exists")
+        append_audit(
+            state_repository,
+            request,
+            "admin.user_created",
+            user["id"],
+            config,
+            actor_id=actor["id"],
+        )
+        return public_user(user, include_email=True)
+
+    @app.patch("/api/admin/users/{target_user_id}")
+    def update_user(
+        target_user_id: str,
+        body: UpdateUserBody,
+        request: Request,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, Any]:
+        _, actor = authenticated(request, state_repository, config)
+        require_role(actor, "Platform Admin")
+        validate_csrf(request, csrf_header, config)
+        if body.role is not None:
+            validate_role(body.role)
+        key = f"user:{target_user_id}"
+        stored = state_repository.get(key)
+        if not stored:
+            raise HTTPException(status_code=404, detail="User not found")
+        changes = body.model_dump(exclude_unset=True)
+        if not changes:
+            return public_user(stored[0], include_email=True)
+        for _attempt in range(5):
+            stored = state_repository.get(key)
+            if not stored:
+                raise HTTPException(status_code=404, detail="User not found")
+            current, version = stored
+            updated = {**current, **changes}
+            updated["cluster_permissions"] = sorted(set(updated.get("cluster_permissions", [])))
+            if state_repository.compare_and_swap(key, updated, version):
+                append_audit(
+                    state_repository,
+                    request,
+                    "admin.user_updated",
+                    target_user_id,
+                    config,
+                    actor_id=actor["id"],
+                )
+                return public_user(updated, include_email=True)
+        raise HTTPException(status_code=409, detail="User changed concurrently. Retry the request.")
+
+    @app.post("/api/admin/users/{target_user_id}/reset-password")
+    def issue_password_reset(
+        target_user_id: str,
+        request: Request,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, Any]:
+        _, actor = authenticated(request, state_repository, config)
+        require_role(actor, "Platform Admin")
+        validate_csrf(request, csrf_header, config)
+        user_record = state_repository.get(f"user:{target_user_id}")
+        if not user_record:
+            raise HTTPException(status_code=404, detail="User not found")
+        token, record = new_reset_token(target_user_id)
+        if not state_repository.create(f"reset:{digest(token)}", record):
+            raise HTTPException(status_code=503, detail="Unable to create reset token")
+        append_audit(
+            state_repository,
+            request,
+            "admin.password_reset_issued",
+            target_user_id,
+            config,
+            actor_id=actor["id"],
+        )
+        return {
+            "reset_token": token,
+            "expires_at": record["expires_at"],
+            "delivery": "Copy this token to the user through a verified secure channel.",
+        }
+
+    @app.post("/api/admin/users/{target_user_id}/revoke-sessions")
+    def revoke_user_sessions(
+        target_user_id: str,
+        request: Request,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, int]:
+        _, actor = authenticated(request, state_repository, config)
+        require_role(actor, "Platform Admin")
+        validate_csrf(request, csrf_header, config)
+        if state_repository.get(f"user:{target_user_id}") is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        revoked = revoke_sessions(state_repository, target_user_id)
+        append_audit(
+            state_repository,
+            request,
+            "admin.sessions_revoked",
+            target_user_id,
+            config,
+            actor_id=actor["id"],
+        )
+        return {"revoked_sessions": revoked}
+
+    @app.get("/api/admin/audit")
+    def audit_events(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> list[dict[str, Any]]:
+        _, user = authenticated(request, state_repository, config)
+        require_role(user, "Platform Admin")
+        return state_repository.list_audit(limit)
+
+    @app.get("/api/admin/collector")
+    def collector_status(request: Request) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_role(user, "Operations Admin")
+        summary = monitoring_store.read_summary()
+        return {
+            "generated_at": summary.get("generated_at"),
+            "last_successful_collection": summary.get("last_successful_collection"),
+            "collection_failures": summary.get("collection_failures", []),
+            "configured_subscriptions": len(config.subscriptions),
+        }
+
+    static_directory = Path(config.static_dir)
+    if static_directory.is_dir():
+        app.mount(
+            "/",
+            StaticFiles(directory=static_directory, html=True),
+            name="frontend",
+        )
+    return app
+
+
+def authenticate_store_request(
+    request: Request,
+    repository: StateRepository,
+    config: Settings,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    token = request.cookies.get(session_cookie_name(config))
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    session_key = f"session:{digest(token)}"
+    stored_session = repository.get(session_key)
+    if not stored_session:
+        raise HTTPException(status_code=401, detail="Session is invalid or expired")
+    session = stored_session[0]
+    if parse_datetime(session["expires_at"]) <= utc_now():
+        repository.delete(session_key)
+        raise HTTPException(status_code=401, detail="Session is invalid or expired")
+    user_record = repository.get(f"user:{session['user_id']}")
+    if not user_record or not user_record[0].get("enabled", False):
+        repository.delete(session_key)
+        raise HTTPException(status_code=401, detail="Session is invalid or expired")
+    return session, user_record[0]
+
+
+def authenticated(
+    request: Request,
+    repository: StateRepository,
+    config: Settings,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    session, user = authenticate_store_request(request, repository, config)
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        check_request_origin(request, config)
+        validate_csrf(
+            request,
+            request.headers.get("x-csrf-token"),
+            config,
+            session,
+        )
+    return session, user
+
+
+def establish_session(
+    repository: StateRepository,
+    user: dict[str, Any],
+    response: Response,
+    config: Settings,
+) -> None:
+    token, csrf_token, session = create_session(user["id"])
+    if not repository.create(f"session:{digest(token)}", session):
+        raise HTTPException(status_code=503, detail="Unable to create session")
+    response.set_cookie(
+        session_cookie_name(config),
+        token,
+        httponly=True,
+        secure=config.secure_cookies,
+        samesite="lax",
+        path="/",
+        max_age=int(SESSION_TTL.total_seconds()),
+    )
+    response.set_cookie(
+        csrf_cookie_name(config),
+        csrf_token,
+        httponly=False,
+        secure=config.secure_cookies,
+        samesite="lax",
+        path="/",
+        max_age=int(SESSION_TTL.total_seconds()),
+    )
+
+
+def validate_csrf(
+    request: Request,
+    header_value: str | None,
+    config: Settings,
+    session: dict[str, Any] | None = None,
+) -> None:
+    cookie_value = request.cookies.get(csrf_cookie_name(config))
+    if not check_csrf(cookie_value, header_value):
+        raise HTTPException(status_code=403, detail="CSRF validation failed")
+    if session and not hmac.compare_digest(digest(cookie_value or ""), session["csrf_hash"]):
+        raise HTTPException(status_code=403, detail="CSRF validation failed")
+
+
+def check_request_origin(request: Request, config: Settings) -> None:
+    origin = request.headers.get("origin")
+    if not origin:
+        return
+    expected = config.public_origin or str(request.base_url).rstrip("/")
+    if origin.rstrip("/") != expected.rstrip("/"):
+        raise HTTPException(status_code=403, detail="Cross-origin request rejected")
+
+
+def consume_login_limit(repository: StateRepository, email_hash: str) -> bool:
+    key = f"login-rate:{email_hash}"
+    now = int(time.time())
+    for _ in range(5):
+        stored = repository.get(key)
+        if stored is None:
+            if repository.create(key, {"window": now, "count": 1}):
+                return True
+            continue
+        value, version = stored
+        window = int(value["window"])
+        count = int(value["count"])
+        if now - window >= 60:
+            updated = {"window": now, "count": 1}
+        elif count >= MAX_LOGIN_ATTEMPTS_PER_MINUTE:
+            return False
+        else:
+            updated = {"window": window, "count": count + 1}
+        if repository.compare_and_swap(key, updated, version):
+            return True
+    raise RuntimeError("Login rate limiter encountered concurrent updates")
+
+
+def update_failed_login(repository: StateRepository, email_hash: str) -> None:
+    now = utc_now()
+
+    def increment(user: dict[str, Any]) -> dict[str, Any]:
+        attempts = int(user.get("failed_attempts", 0)) + 1
+        locked_until = user.get("locked_until")
+        if attempts >= MAX_FAILED_PASSWORDS:
+            locked_until = isoformat(now + LOCKOUT_DURATION)
+            attempts = 0
+        return {**user, "failed_attempts": attempts, "locked_until": locked_until}
+
+    retry_update(repository, f"user:{email_hash}", increment)
+
+
+def append_audit(
+    repository: StateRepository,
+    request: Request,
+    action: str,
+    subject_id: str,
+    config: Settings,
+    actor_id: str | None = None,
+) -> None:
+    repository.append_audit(
+        {
+            "id": uuid.uuid4().hex,
+            "timestamp": isoformat(utc_now()),
+            "action": action,
+            "actor_id": actor_id or subject_id,
+            "subject_id": subject_id,
+            "source_ip": request.client.host if request.client else "unknown",
+        }
+    )
+
+
+def public_user(user: dict[str, Any], include_email: bool = False) -> dict[str, Any]:
+    result = {
+        "id": user["id"],
+        "display_name": user["display_name"],
+        "role": user["role"],
+        "cluster_permissions": user.get("cluster_permissions", []),
+        "enabled": user.get("enabled", False),
+        "force_password_reset": user.get("force_password_reset", False),
+    }
+    if include_email:
+        result["email"] = user["email"]
+    return result
+
+
+def validate_role(role: str) -> None:
+    if role not in ROLES:
+        raise HTTPException(status_code=422, detail="Invalid application role")
+
+
+def require_role(user: dict[str, Any], role: str) -> None:
+    if user.get("role") != role and user.get("role") != "Platform Admin":
+        raise HTTPException(status_code=403, detail="Insufficient permissions")
+
+
+def require_usable_account(user: dict[str, Any]) -> None:
+    if user.get("force_password_reset"):
+        raise HTTPException(status_code=403, detail="Password reset is required")
+
+
+def can_access_cluster(user: dict[str, Any], cluster_id: str) -> bool:
+    return user["role"] == "Platform Admin" or any(
+        authorized_id.casefold() == cluster_id.casefold()
+        for authorized_id in user.get("cluster_permissions", [])
+    )
+
+
+def cluster_monitoring_state(cluster: dict[str, Any]) -> str:
+    collected = cluster.get("last_collected_at")
+    if not collected:
+        return "stale"
+    try:
+        return "stale" if utc_now() - parse_datetime(collected) > STALE_AFTER else "current"
+    except (ValueError, TypeError):
+        return "stale"
+
+
+def sum_nullable(values: Any) -> int | float | None:
+    items = list(values)
+    if not items:
+        return 0
+    if any(type(value) not in (int, float) for value in items):
+        return None
+    return sum(items)
+
+
+def revoke_sessions(repository: StateRepository, user_id: str) -> int:
+    revoke = getattr(repository, "revoke_sessions_for_user", None)
+    if revoke is None:
+        raise RuntimeError("Session revocation is not supported by this repository")
+    return revoke(user_id)
+
+
+def session_cookie_name(config: Settings) -> str:
+    return "__Host-ops_session" if config.secure_cookies else "ops_session"
+
+
+def csrf_cookie_name(config: Settings) -> str:
+    return "__Host-ops_csrf" if config.secure_cookies else "ops_csrf"
+
+
+app = create_app()

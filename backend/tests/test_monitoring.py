@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+from app.monitoring import (
+    documented_metric_names,
+    last_metric_values,
+    metric_rows,
+    parquet_blob_date,
+    summarize_cluster,
+)
+
+
+def test_only_documented_metrics_exposed_by_resource_are_selected() -> None:
+    definitions = [
+        SimpleNamespace(
+            name=SimpleNamespace(value="Percentage CPU"),
+            primary_aggregation_type="Average",
+            supported_aggregation_types=["Average", "Maximum"],
+        ),
+        SimpleNamespace(
+            name=SimpleNamespace(value="Undocumented Custom Metric"),
+            primary_aggregation_type="Average",
+            supported_aggregation_types=["Average"],
+        ),
+        SimpleNamespace(
+            name=SimpleNamespace(value="Used Memory Bytes"),
+            primary_aggregation_type="Maximum",
+            supported_aggregation_types=["Maximum"],
+        ),
+    ]
+    assert documented_metric_names(definitions) == [
+        ("Percentage CPU", "Average"),
+        ("Used Memory Bytes", "Maximum"),
+    ]
+
+
+def test_metric_rows_preserve_aggregation_dimensions_and_timestamp() -> None:
+    timestamp = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    metric = SimpleNamespace(
+        name=SimpleNamespace(value="Percentage CPU"),
+        unit=SimpleNamespace(value="Percent"),
+        timeseries=[
+            SimpleNamespace(
+                metadatavalues=[
+                    SimpleNamespace(name=SimpleNamespace(value="Node"), value="node-01"),
+                ],
+                data=[
+                    SimpleNamespace(
+                        time_stamp=timestamp,
+                        average=17.25,
+                        minimum=12.0,
+                        maximum=22.0,
+                        total=float("nan"),
+                        count=None,
+                    )
+                ],
+            )
+        ],
+    )
+    rows = metric_rows("/clusters/test", [metric])
+    assert {row["aggregation"] for row in rows} == {"Average", "Minimum", "Maximum"}
+    assert all(row["cluster_id"] == "/clusters/test" for row in rows)
+    assert all(row["unit"] == "Percent" for row in rows)
+    assert all(row["dimensions_json"] == '{"Node":"node-01"}' for row in rows)
+    assert last_metric_values(rows)["Percentage CPU"]["value"] == 17.25
+
+
+def test_cluster_summary_does_not_infer_health_or_inventory() -> None:
+    cluster = summarize_cluster(
+        {
+            "id": (
+                "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.AzureStackHCI/clusters/c1"
+            ),
+            "name": "c1",
+            "subscriptionId": "sub",
+            "resourceGroup": "rg",
+            "location": "eastus",
+        },
+        None,
+        {},
+    )
+    assert cluster["health_status"] == "unknown"
+    assert cluster["node_count"] is None
+    assert cluster["vm_count"] is None
+    assert cluster["update_status"] == "unavailable"
+
+
+def test_blob_partition_date_is_parsed_without_scanning_other_clusters() -> None:
+    path = "cluster=abc/year=2026/month=12/day=08/metrics-20261208T120000Z.parquet"
+    assert parquet_blob_date(path).isoformat() == "2026-12-08"
+    assert parquet_blob_date("unrelated/blob.parquet") is None
