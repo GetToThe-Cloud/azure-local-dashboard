@@ -4,6 +4,8 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
 ### Added
 
 - Collection of the documented Azure Local metric catalog across node, drive, network, VHD, VM, and volume dimensions, intersected with live metric definitions.
@@ -14,11 +16,14 @@ All notable changes are documented here. This project follows Semantic Versionin
 - Read-only Azure Local update summary, update package, and update-run collection with configurable six-hour default cadence, backend cluster RBAC, and dashboard history.
 - Dashboard node/volume/aggregate-VM views and dimension-aware metric series/history.
 - English-language responsive dashboard shell with role-gated administration, URL-backed navigation and time range, API-backed KPIs, cluster tiles, data-freshness indicators, and a persistent light/dark switch.
+- Platform Admin user creation and management, with cluster permissions, plus direct-link SPA route fallback.
 - Honest unavailable/empty states for individual VM inventory; missing or non-aligned storage measurements are not estimated.
 - Component tests, a production bundle fixture sentinel, and opt-in Playwright navigation tests against an authenticated live API.
 
 ### Changed
 
+- Insights event collection maps Azure Arc machine events back to their owning Azure Local cluster.
+- Dashboard and cluster detail views show live ARM cluster status, connectivity, and last-sync time separately from Insights health.
 - Container Apps environment logs and metrics route through Azure Monitor diagnostic settings to the approved Log Analytics workspace.
 - Container Apps receives the user-assigned managed identity client ID so Azure SDK credentials can select it at startup.
 - Cluster-level metric summaries no longer select arbitrary node/VM dimension values.
@@ -27,6 +32,12 @@ All notable changes are documented here. This project follows Semantic Versionin
 - Dashboard exposes storage, error/warning, update, uptime, and collection-interval aggregates from collected API data; staleness uses twice the configured interval.
 - API errors include a correlation ID for troubleshooting.
 - Deployment supports optional Log Analytics workspaces with workspace-scoped Log Analytics Reader role assignments.
+
+### Known limitations
+
+- Insights still requires externally configured DCR/agent collection; Insights snapshots and event history are not independently persisted, and update-run history is cached only in the latest summary.
+- Per-VM inventory, historical backfill, Entra ID, password-reset email, private endpoints, automated rollback, and real-Azure integration tests are not implemented.
+- Subscription/workspace/cluster selection and collection-interval management are not available in the admin UI.
 
 ## [0.1.0] - 2026-12-08
 

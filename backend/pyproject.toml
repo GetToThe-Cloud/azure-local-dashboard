@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "azure-local-operations-monitor"
-version = "0.1.0"
+version = "0.5.0"
 description = "Secure monitoring dashboard and scheduled collector for Azure Local"
 requires-python = ">=3.12"
 dependencies = [

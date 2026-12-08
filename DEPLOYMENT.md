@@ -48,6 +48,7 @@ The infrastructure-only deployment mode is also available by omitting `applicati
 
 The root `Dockerfile` builds the Vite frontend and installs the FastAPI backend in a Python 3.12 slim image. The runtime user is non-root and serves the compiled UI and `/api` from the same origin. Container App settings include:
 
+- The release version is sourced from `frontend/package.json`; the deployment workflow uses it for the image tag and `APP_VERSION`. Keep it aligned with `frontend/package-lock.json` and `backend/pyproject.toml`; the backend and Bicep defaults provide the same version for local and infrastructure-only deployments.
 - `APP_ENV=production`, `APP_VERSION`, `GIT_SHA`, and `BUILD_TIMESTAMP`.
 - `AZURE_CLIENT_ID` for selecting the assigned user-managed identity, plus its Azure Table and Blob endpoints.
 - `AZURE_SUBSCRIPTIONS`, `COLLECTION_INTERVAL_MINUTES`, `UPDATE_COLLECTION_INTERVAL_HOURS`, and `RETENTION_DAYS`.
