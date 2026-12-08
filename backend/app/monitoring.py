@@ -181,6 +181,7 @@ class BlobMonitoringStore:
         cluster_id: str,
         start: datetime,
         end: datetime,
+        metric_names: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         if self._service is None:
             raise HistoryUnavailable("Historical storage is not configured")
@@ -210,18 +211,29 @@ class BlobMonitoringStore:
                 local_files.append(str(destination))
 
             paths = ", ".join("'" + path.replace("'", "''") + "'" for path in local_files)
+            metric_filter = ""
+            parameters: list[Any] = [
+                cluster_id,
+                start.astimezone(UTC),
+                end.astimezone(UTC),
+            ]
+            if metric_names:
+                placeholders = ", ".join("?" for _ in metric_names)
+                metric_filter = f"AND metric_name IN ({placeholders})"
+                parameters.extend(metric_names)
             query = f"""
                 SELECT timestamp, cluster_id, metric_name, unit, aggregation,
                        value, dimensions_json
                 FROM read_parquet([{paths}], union_by_name = true)
                 WHERE lower(cluster_id) = lower(?)
                   AND timestamp >= ? AND timestamp <= ?
+                  {metric_filter}
                 ORDER BY timestamp, metric_name, aggregation
             """
             with duckdb.connect(":memory:") as connection:
                 cursor = connection.execute(
                     query,
-                    [cluster_id, start.astimezone(UTC), end.astimezone(UTC)],
+                    parameters,
                 )
                 columns = [description[0] for description in cursor.description]
                 return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
@@ -331,6 +343,81 @@ def latest_metric_series(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             item["aggregation"].casefold(),
         ),
     )
+
+
+def build_storage_history(
+    cluster_id: str,
+    cluster_name: str,
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    grouped: dict[tuple[datetime, str], dict[str, float]] = {}
+    for row in rows:
+        metric_name = row.get("metric_name")
+        if metric_name not in {"Volume Size Total", "Volume Size Available"}:
+            continue
+        timestamp = row.get("timestamp")
+        if isinstance(timestamp, str):
+            try:
+                timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+        if not isinstance(timestamp, datetime):
+            continue
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=UTC)
+        else:
+            timestamp = timestamp.astimezone(UTC)
+        dimensions = row.get("dimensions_json") or "{}"
+        value = row.get("value")
+        if not isinstance(dimensions, str) or type(value) not in (int, float):
+            continue
+        grouped.setdefault((timestamp, dimensions), {})[metric_name] = float(value)
+
+    by_timestamp: dict[datetime, list[dict[str, float]]] = {}
+    for (timestamp, _), values in grouped.items():
+        by_timestamp.setdefault(timestamp, []).append(values)
+
+    points = []
+    for timestamp, volume_values in by_timestamp.items():
+        if not all(
+            "Volume Size Total" in values and "Volume Size Available" in values
+            for values in volume_values
+        ):
+            points.append(_unknown_storage_point(cluster_id, cluster_name, timestamp))
+            continue
+        total_bytes = sum(values["Volume Size Total"] for values in volume_values)
+        available_bytes = sum(values["Volume Size Available"] for values in volume_values)
+        used_bytes = total_bytes - available_bytes
+        used_percent = used_bytes / total_bytes * 100 if total_bytes > 0 else None
+        if used_bytes < 0 or available_bytes < 0 or used_percent is None:
+            points.append(_unknown_storage_point(cluster_id, cluster_name, timestamp))
+            continue
+        points.append(
+            {
+                "cluster_id": cluster_id,
+                "cluster_name": cluster_name,
+                "timestamp": timestamp.isoformat().replace("+00:00", "Z"),
+                "used_bytes": used_bytes,
+                "total_bytes": total_bytes,
+                "used_percent": round(used_percent, 1),
+            }
+        )
+    return sorted(points, key=lambda point: point["timestamp"])
+
+
+def _unknown_storage_point(
+    cluster_id: str,
+    cluster_name: str,
+    timestamp: datetime,
+) -> dict[str, Any]:
+    return {
+        "cluster_id": cluster_id,
+        "cluster_name": cluster_name,
+        "timestamp": timestamp.isoformat().replace("+00:00", "Z"),
+        "used_bytes": None,
+        "total_bytes": None,
+        "used_percent": None,
+    }
 
 
 def documented_metric_names(definitions: list[Any]) -> list[tuple[str, str]]:

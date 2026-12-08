@@ -20,7 +20,13 @@ class FakeMonitoringStore:
     def read_summary(self) -> dict[str, Any]:
         return self.summary
 
-    def query_history(self, cluster_id: str, start: Any, end: Any) -> list[dict[str, Any]]:
+    def query_history(
+        self,
+        cluster_id: str,
+        start: Any,
+        end: Any,
+        metric_names: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
         return []
 
 

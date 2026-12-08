@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import {
   ChartPlaceholder,
@@ -11,23 +11,26 @@ import {
   EventsTable,
   KpiCard,
   LoadingKpis,
+  MonitoringSettingsForm,
   StatusPill,
   StorageMeter,
   Timeline,
+  TrendChart,
   UpdateBadge,
 } from './App'
 
 describe('dashboard components', () => {
   it('renders unknown storage as unavailable and colors known thresholds semantically', () => {
-    const { rerender } = render(<StorageMeter percent={null} usedBytes={null} totalBytes={null} />)
+    const thresholds = { warningThreshold: 75, criticalThreshold: 85 }
+    const { rerender } = render(<StorageMeter percent={null} usedBytes={null} totalBytes={null} {...thresholds} />)
     expect(screen.getAllByText('—').length).toBeGreaterThan(0)
     expect(screen.getByLabelText('Storage unavailable')).toBeInTheDocument()
     expect(screen.getByTitle(/Unavailable/)).toBeInTheDocument()
 
-    rerender(<StorageMeter percent={80} usedBytes={80} totalBytes={100} />)
+    rerender(<StorageMeter percent={80} usedBytes={80} totalBytes={100} {...thresholds} />)
     expect(screen.getByText('80%')).toBeInTheDocument()
     expect(document.querySelector('.storage-warning')).toBeInTheDocument()
-    rerender(<StorageMeter percent={85} usedBytes={85} totalBytes={100} />)
+    rerender(<StorageMeter percent={85} usedBytes={85} totalBytes={100} {...thresholds} />)
     expect(document.querySelector('.storage-critical')).toBeInTheDocument()
   })
 
@@ -89,10 +92,149 @@ describe('dashboard components', () => {
     expect(navigate).toHaveBeenCalledWith('/updates')
     cleanup()
 
-    render(<EventsTable timestamp={null} intervalMinutes={5} onOpenRoute={navigate} />)
-    expect(screen.getByText(/API does not provide event history/)).toBeInTheDocument()
+    render(
+      <EventsTable
+        intervalMinutes={5}
+        onOpenRoute={navigate}
+        onOpenEvent={() => undefined}
+        onRetry={() => undefined}
+      />,
+    )
+    expect(screen.getByText('No events in this period')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /All events/ }))
     expect(navigate).toHaveBeenCalledWith('/events')
+  })
+
+  it('renders real event details and opens the event drawer', () => {
+    const openEvent = vi.fn()
+    const changeSeverity = vi.fn()
+    const event = {
+      id: 'event-1',
+      event_id: 1234,
+      severity: 'error' as const,
+      timestamp: '2026-12-08T10:00:00Z',
+      first_seen: '2026-12-08T09:55:00Z',
+      last_seen: '2026-12-08T10:00:00Z',
+      occurrence_count: 2,
+      cluster_id: '/subscriptions/test/clusters/real-cluster',
+      cluster_name: 'real-cluster',
+      node: 'node-01',
+      message: 'Health service reported an error',
+      source: 'HealthService',
+      resource_id: '/subscriptions/test/clusters/real-cluster',
+      raw_properties: { event_data: '<EventData />', parameter_xml: null, message: null },
+    }
+    render(
+      <EventsTable
+        result={{
+          status: 'available',
+          source: 'Log Analytics Event table',
+          queried_at: new Date().toISOString(),
+          start: '2026-12-08T09:00:00Z',
+          end: '2026-12-08T10:00:00Z',
+          events: [event],
+          warnings: [],
+          reason: null,
+        }}
+        intervalMinutes={5}
+        onOpenRoute={() => undefined}
+        onOpenEvent={openEvent}
+        onRetry={() => undefined}
+        selectedSeverity="all"
+        onSeverityChange={changeSeverity}
+      />,
+    )
+    expect(screen.getByText('Health service reported an error')).toBeInTheDocument()
+    expect(screen.getByText('Error')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Open error event for real-cluster/ }))
+    expect(openEvent).toHaveBeenCalledWith(event)
+    fireEvent.click(screen.getByRole('button', { name: 'Warnings' }))
+    expect(changeSeverity).toHaveBeenCalledWith('warning')
+  })
+
+  it('surfaces partial storage history and provides keyboard-accessible timestamp navigation', () => {
+    const onPoint = vi.fn()
+    const timestamp = '2026-12-08T10:00:00Z'
+    render(
+      <TrendChart
+        result={{
+          status: 'partial',
+          source: 'Azure Monitor Metrics',
+          queried_at: new Date().toISOString(),
+          start: '2026-12-08T09:00:00Z',
+          end: timestamp,
+          expected_clusters: 2,
+          clusters: [],
+          points: [{
+            timestamp,
+            used_bytes: 100,
+            total_bytes: 200,
+            used_percent: 50,
+            available_clusters: 1,
+            expected_clusters: 2,
+          }],
+          warnings: ['Measurements are missing or not time-aligned across clusters'],
+          reason: null,
+        }}
+        loading={false}
+        error={undefined}
+        intervalMinutes={5}
+        onRetry={() => undefined}
+        onPoint={onPoint}
+      />,
+    )
+    expect(screen.getByRole('status')).toHaveTextContent('Measurements are missing')
+    fireEvent.click(screen.getByRole('button', { name: /Open storage view at/ }))
+    expect(onPoint).toHaveBeenCalledWith(timestamp)
+  })
+
+  it('shows a real storage-history error with a working retry action', () => {
+    const onRetry = vi.fn()
+    const error = Object.assign(new Error('Storage API unavailable'), { correlationId: 'storage-correlation-id' })
+    render(
+      <TrendChart
+        result={undefined}
+        loading={false}
+        error={error}
+        intervalMinutes={5}
+        onRetry={onRetry}
+        onPoint={() => undefined}
+      />,
+    )
+    expect(screen.getByText(/Storage API unavailable/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(onRetry).toHaveBeenCalledOnce()
+  })
+
+  it('saves API-backed storage thresholds from the admin form', async () => {
+    const settings = {
+      storage_warning_percent: 75,
+      storage_critical_percent: 85,
+      updated_at: null,
+      updated_by: null,
+    }
+    const onSave = vi.fn().mockResolvedValue({
+      ...settings,
+      storage_warning_percent: 78,
+      storage_critical_percent: 91,
+    })
+    render(
+      <MonitoringSettingsForm
+        query={{ data: settings, error: undefined, isError: false, isLoading: false }}
+        onRetry={() => undefined}
+        onSave={onSave}
+      />,
+    )
+    fireEvent.change(screen.getByLabelText('Storage warning threshold percent'), { target: { value: '78' } })
+    fireEvent.change(screen.getByLabelText('Storage critical threshold percent'), { target: { value: '91' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save thresholds' }))
+
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith({
+        storage_warning_percent: 78,
+        storage_critical_percent: 91,
+      })
+    })
   })
 
   it('renders cluster tiles using actual nullable fields and opens detail/actions', () => {
@@ -118,7 +260,16 @@ describe('dashboard components', () => {
       last_collected_at: null,
       latest_metrics: {},
     }
-    render(<ClusterTile cluster={cluster} collectionIntervalMinutes={5} staleLimitMs={600_000} onSelect={onSelect} onOpenRoute={onOpenRoute} />)
+    render(
+      <ClusterTile
+        cluster={cluster}
+        storageThresholds={{ storage_warning_percent: 75, storage_critical_percent: 85 }}
+        collectionIntervalMinutes={5}
+        staleLimitMs={600_000}
+        onSelect={onSelect}
+        onOpenRoute={onOpenRoute}
+      />,
+    )
     fireEvent.click(screen.getByRole('button', { name: /Open cluster OPS_TEST_ONLY_CLUSTER_87934/ }))
     expect(onSelect).toHaveBeenCalledOnce()
     fireEvent.click(screen.getByRole('button', { name: /Status unknown/ }))

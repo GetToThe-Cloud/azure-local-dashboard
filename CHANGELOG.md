@@ -8,9 +8,12 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 - Collection of the documented Azure Local metric catalog across node, drive, network, VHD, VM, and volume dimensions, intersected with live metric definitions.
 - Optional, workspace-scoped Azure Local Insights collection for documented node, VM-state, volume, and cluster event snapshots.
+- On-demand, read-only Azure Local event history with time/severity filters, raw event details, and backend-enforced cluster RBAC.
+- RBAC-filtered storage history and dashboard trend using exact-time-aligned `Volume Size Total` and `Volume Size Available` Parquet measurements.
+- Operations Admin storage threshold settings with input validation, ETag conditional persistence, audit records, and dashboard-wide application.
 - Dashboard node/volume/aggregate-VM views and dimension-aware metric series/history.
 - English-language responsive dashboard shell with role-gated administration, URL-backed navigation and time range, API-backed KPIs, cluster tiles, data-freshness indicators, and a persistent light/dark switch.
-- Honest unavailable/empty states for event history, individual VM inventory, update history, and storage trends not provided by the API.
+- Honest unavailable/empty states for individual VM inventory and update history; missing or non-aligned storage measurements are not estimated.
 - Component tests, a production bundle fixture sentinel, and opt-in Playwright navigation tests against an authenticated live API.
 
 ### Changed

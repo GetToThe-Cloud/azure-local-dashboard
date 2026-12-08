@@ -23,8 +23,10 @@ The authentication provider is replaceable through a Python protocol, but only l
 - Cluster grants are exact ARM resource IDs. The dashboard, detail, and history endpoints check the grant server-side; inaccessible clusters return 404 to avoid confirming their existence.
 - The current deployment script grants the app identity subscription-level Reader on configured monitoring subscriptions. Remove subscriptions from configuration and role assignments when they are no longer monitored.
 - Optional Insights collection grants the app identity Log Analytics Reader at each configured workspace only. The collector uses read-only KQL against documented event IDs and does not create or modify workspaces, DCRs, or cluster resources. Workspace access-control mode and cross-subscription role assignment must be checked during deployment.
+- The event-history endpoint uses that workspace-scoped identity for read-only KQL. It filters exact cluster resource IDs after applying the user's backend cluster grants; event messages and raw properties are returned only for those authorized clusters.
 - Dashboard collection failures are filtered by the caller's exact cluster grants; the Operations Admin collector endpoint remains restricted to that role.
-- No monitoring write/update API is implemented. Do not add update execution under this read-only application identity.
+- Operations Admin may update only application storage warning/critical thresholds; the backend validates ordering and bounds, persists with ETag compare-and-swap, and audits each change. These settings do not change Azure resources.
+- No Azure monitoring-resource write API or cluster update-execution API is implemented. Do not add update execution under this read-only application identity.
 
 ## Secrets and data
 
