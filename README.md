@@ -10,24 +10,25 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - Four roles and case-insensitive ARM cluster-resource-ID grants enforced in the API, including dashboard aggregates and historical queries.
 - Atomic one-time administrator bootstrap. Azure Table Storage uses ETag conditional updates and an entity-group transaction for the bootstrap marker and initial account.
 - Azure Resource Graph discovery of `Microsoft.AzureStackHCI/clusters` in configured subscriptions.
-- Azure Monitor metric-definition discovery followed by queries only for documented Azure Local cluster metrics that the resource reports as supported.
+- Azure Monitor metric-definition discovery followed by queries for the official Azure Local metric catalog (60+ documented metrics), limited to metric names and aggregations reported by each resource.
+- Optional Azure Local Insights queries against explicitly configured Log Analytics workspaces. When Insights and its DCR are already enabled, documented events provide node snapshots, aggregate VM states, volume capacity, cluster health counts, and cluster CPU/memory snapshots.
 - Zstandard-compressed Parquet metric files in date- and cluster-hash-partitioned Blob paths, incremental checkpoints, idempotent batch writes, and a renewable Blob lease to prevent overlapping collectors.
 - Summary JSON for dashboard loading, a DuckDB-backed, cluster-authorized history endpoint, and a 365-day maximum query range.
-- Responsive dark/light dashboard, separate health and update indicators, filtering, cluster details, and an actual-metrics-only CPU history chart.
+- Responsive dark/light dashboard, separate health and update indicators, filtering, cluster details, dimension-aware metric history, and node/volume/VM-state snapshots when Insights is configured.
 - Scale-to-zero Container App, scheduled Container Apps Job, managed identity, storage lifecycle policy, Docker build, Bicep, deployment script, CI scanning, and OIDC deployment workflow.
 
 ## Important capability boundaries
 
 These features are **not implemented yet** and must not be interpreted as collected or supported:
 
-- Azure Local node and VM inventory, VM-to-cluster associations, health faults, storage capacity totals, events/errors/warnings, update availability, installed-update history, and update progress.
-- A Log Analytics/KQL collector, monitoring configuration UI, and backfill workflow.
+- Per-VM inventory, individual VM power/provisioning/health details, full health-fault/event history, historical Insights snapshots, update availability, installed-update history, and update progress.
+- A monitoring configuration UI and historical backfill workflow. Log Analytics workspace IDs and resource IDs must currently be provided during deployment; the app does not enable Insights, install agents, or create DCRs.
 - User-management and cluster-configuration screens. User administration is available through restricted API endpoints; there is no finished admin portal.
 - Password-reset email delivery. A Platform Admin issues a short-lived reset token and must share it through a verified secure channel.
 - Microsoft Entra ID authentication/account linking. A provider interface is present, but only local password authentication is implemented.
 - Private endpoints/VNet integration, Key Vault integration, automated rollback, and real-Azure integration tests.
 
-The Azure Local metrics integration is deliberately capability-driven: it intersects the official documented monitoring-tab metrics with each resource's live metric definitions. It does not assume metric availability, node relationships, or update fields. Health remains `unknown` until an authoritative health source is added. See [ARCHITECTURE.md](ARCHITECTURE.md) for the corresponding sources and gaps.
+The Azure Local metrics integration is deliberately capability-driven: it intersects the official documented metric catalog with each resource's live metric definitions and keeps dimension-specific time series separate. Insights event snapshots are optional and only accepted for exact cluster ARM resource IDs. Without recent Insights data, health remains `unknown`; update state remains unavailable because no supported update API is implemented. See [ARCHITECTURE.md](ARCHITECTURE.md) for the sources and remaining gaps.
 
 ## Local development
 

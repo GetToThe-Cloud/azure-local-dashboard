@@ -1,7 +1,81 @@
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
+from uuid import UUID
+
+
+@dataclass(frozen=True)
+class LogAnalyticsWorkspace:
+    workspace_id: str
+    resource_id: str
+    subscription_id: str
+    resource_group: str
+    name: str
+
+
+def parse_log_analytics_workspaces(raw: str) -> tuple[LogAnalyticsWorkspace, ...]:
+    if not raw.strip():
+        return ()
+    try:
+        values = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError("LOG_ANALYTICS_WORKSPACES must be valid JSON") from error
+    if not isinstance(values, list):
+        raise ValueError("LOG_ANALYTICS_WORKSPACES must be a JSON array")
+
+    workspaces: list[LogAnalyticsWorkspace] = []
+    seen: set[str] = set()
+    seen_workspace_ids: set[str] = set()
+    for value in values:
+        if not isinstance(value, dict):
+            raise ValueError("Each Log Analytics workspace must be an object")
+        workspace_id = value.get("workspace_id")
+        resource_id = value.get("resource_id")
+        if not isinstance(workspace_id, str) or not isinstance(resource_id, str):
+            raise ValueError("Each workspace requires workspace_id and resource_id strings")
+        try:
+            normalized_workspace_id = str(UUID(workspace_id))
+        except ValueError as error:
+            raise ValueError("Log Analytics workspace_id must be a UUID") from error
+        if normalized_workspace_id in seen_workspace_ids:
+            raise ValueError("LOG_ANALYTICS_WORKSPACES contains a duplicate workspace_id")
+
+        parts = [part for part in resource_id.strip("/").split("/") if part]
+        if (
+            len(parts) != 8
+            or parts[0].casefold() != "subscriptions"
+            or parts[2].casefold() != "resourcegroups"
+            or parts[4].casefold() != "providers"
+            or parts[5].casefold() != "microsoft.operationalinsights"
+            or parts[6].casefold() != "workspaces"
+            or not parts[7]
+        ):
+            raise ValueError(
+                "Workspace resource_id must identify a "
+                "Microsoft.OperationalInsights/workspaces resource"
+            )
+        try:
+            subscription_id = str(UUID(parts[1]))
+        except ValueError as error:
+            raise ValueError("Workspace resource_id must contain a subscription UUID") from error
+
+        normalized_resource_id = "/" + "/".join(parts)
+        if normalized_resource_id.casefold() in seen:
+            raise ValueError("LOG_ANALYTICS_WORKSPACES contains a duplicate resource_id")
+        seen.add(normalized_resource_id.casefold())
+        seen_workspace_ids.add(normalized_workspace_id)
+        workspaces.append(
+            LogAnalyticsWorkspace(
+                workspace_id=normalized_workspace_id,
+                resource_id=normalized_resource_id,
+                subscription_id=subscription_id,
+                resource_group=parts[3],
+                name=parts[7],
+            )
+        )
+    return tuple(workspaces)
 
 
 @dataclass(frozen=True)
@@ -20,6 +94,7 @@ class Settings:
     subscriptions: tuple[str, ...]
     collector_interval_minutes: int
     retention_days: int
+    log_analytics_workspaces: tuple[LogAnalyticsWorkspace, ...]
     static_dir: str
 
     @classmethod
@@ -49,6 +124,9 @@ class Settings:
             ),
             collector_interval_minutes=interval,
             retention_days=retention,
+            log_analytics_workspaces=parse_log_analytics_workspaces(
+                os.getenv("LOG_ANALYTICS_WORKSPACES", "")
+            ),
             static_dir=os.getenv("STATIC_DIR", "../frontend/dist"),
         )
 

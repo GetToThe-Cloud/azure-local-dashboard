@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from app.monitoring import (
     documented_metric_names,
     last_metric_values,
+    latest_metric_series,
     metric_rows,
     parquet_blob_date,
     summarize_cluster,
@@ -29,10 +30,46 @@ def test_only_documented_metrics_exposed_by_resource_are_selected() -> None:
             primary_aggregation_type="Maximum",
             supported_aggregation_types=["Maximum"],
         ),
+        SimpleNamespace(
+            name=SimpleNamespace(value="Disk Read and Write"),
+            primary_aggregation_type="Sum",
+            supported_aggregation_types=["Sum", "Maximum"],
+        ),
     ]
     assert documented_metric_names(definitions) == [
         ("Percentage CPU", "Average"),
         ("Used Memory Bytes", "Maximum"),
+        ("Disk Read and Write", "Total"),
+    ]
+
+
+def test_new_documented_metric_families_are_selected_without_unknown_metrics() -> None:
+    definitions = [
+        SimpleNamespace(
+            name=SimpleNamespace(value="VM Percentage CPU"),
+            primary_aggregation_type="Maximum",
+            supported_aggregation_types=["Maximum", "Average"],
+        ),
+        SimpleNamespace(
+            name=SimpleNamespace(value="Volume Size Available"),
+            primary_aggregation_type="Maximum",
+            supported_aggregation_types=["Maximum"],
+        ),
+        SimpleNamespace(
+            name=SimpleNamespace(value="GPU Temperature"),
+            primary_aggregation_type="Maximum",
+            supported_aggregation_types=["Maximum"],
+        ),
+        SimpleNamespace(
+            name=SimpleNamespace(value="Invented VM Metric"),
+            primary_aggregation_type="Maximum",
+            supported_aggregation_types=["Maximum"],
+        ),
+    ]
+    assert documented_metric_names(definitions) == [
+        ("VM Percentage CPU", "Maximum"),
+        ("Volume Size Available", "Maximum"),
+        ("GPU Temperature", "Maximum"),
     ]
 
 
@@ -64,7 +101,33 @@ def test_metric_rows_preserve_aggregation_dimensions_and_timestamp() -> None:
     assert all(row["cluster_id"] == "/clusters/test" for row in rows)
     assert all(row["unit"] == "Percent" for row in rows)
     assert all(row["dimensions_json"] == '{"Node":"node-01"}' for row in rows)
-    assert last_metric_values(rows)["Percentage CPU"]["value"] == 17.25
+    assert last_metric_values(rows) == {}
+    assert latest_metric_series(rows)[0]["dimensions_json"] == '{"Node":"node-01"}'
+
+
+def test_metric_rows_keep_the_requested_primary_aggregation_only() -> None:
+    metric = SimpleNamespace(
+        name=SimpleNamespace(value="Percentage CPU"),
+        unit="Percent",
+        timeseries=[
+            SimpleNamespace(
+                metadatavalues=[],
+                data=[
+                    SimpleNamespace(
+                        time_stamp=datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+                        average=17.25,
+                        minimum=12.0,
+                        maximum=22.0,
+                        total=None,
+                        count=None,
+                    )
+                ],
+            )
+        ],
+    )
+    rows = metric_rows("/clusters/test", [metric], "Maximum")
+    assert [(row["aggregation"], row["value"]) for row in rows] == [("Maximum", 22.0)]
+    assert last_metric_values(rows)["Percentage CPU"]["value"] == 22.0
 
 
 def test_cluster_summary_does_not_infer_health_or_inventory() -> None:

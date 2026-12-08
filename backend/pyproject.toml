@@ -13,6 +13,7 @@ dependencies = [
   "azure-identity>=1.19",
   "azure-mgmt-monitor>=7.0",
   "azure-mgmt-resourcegraph>=8.0",
+  "azure-monitor-query>=2.0",
   "azure-storage-blob>=12.24",
   "duckdb>=1.1",
   "fastapi>=0.115",

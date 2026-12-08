@@ -41,6 +41,7 @@ def client(tmp_path: Any) -> TestClient:
         subscriptions=(),
         collector_interval_minutes=5,
         retention_days=365,
+        log_analytics_workspaces=(),
         static_dir=str(tmp_path / "missing"),
     )
     repository = SQLiteRepository(settings.database_path)

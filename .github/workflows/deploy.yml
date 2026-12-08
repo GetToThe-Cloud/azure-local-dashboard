@@ -38,6 +38,7 @@ jobs:
           STORAGE_NAME: ${{ vars.STORAGE_ACCOUNT_NAME }}
           ENVIRONMENT_NAME: ${{ vars.CONTAINER_APPS_ENVIRONMENT }}
           MONITORING_SUBSCRIPTIONS: ${{ vars.MONITORING_SUBSCRIPTIONS }}
+          LOG_ANALYTICS_WORKSPACES_JSON: ${{ vars.LOG_ANALYTICS_WORKSPACES_JSON }}
         run: |
           for value in "$RESOURCE_GROUP" "$REGION" "$APP_NAME" "$ACR_NAME" "$STORAGE_NAME" "$ENVIRONMENT_NAME"; do
             test -n "$value" || { echo "A required deployment variable is empty."; exit 1; }
@@ -46,6 +47,38 @@ jobs:
             echo "Set MONITORING_SUBSCRIPTIONS to comma-separated subscription IDs."
             exit 1
           fi
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import uuid
+
+          raw = os.environ.get("LOG_ANALYTICS_WORKSPACES_JSON", "").strip()
+          if raw:
+              workspaces = json.loads(raw)
+              if not isinstance(workspaces, list):
+                  raise SystemExit("LOG_ANALYTICS_WORKSPACES_JSON must be a JSON array.")
+              seen_workspace_ids = set()
+              seen_resource_ids = set()
+              for workspace in workspaces:
+                  if not isinstance(workspace, dict):
+                      raise SystemExit("Each Log Analytics workspace must be an object.")
+                  workspace_id = str(uuid.UUID(workspace["workspace_id"]))
+                  resource_id = workspace["resource_id"]
+                  match = re.fullmatch(
+                      r"/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[^/]+/"
+                      r"providers/Microsoft\.OperationalInsights/workspaces/[^/]+",
+                      resource_id,
+                      re.IGNORECASE,
+                  )
+                  if not match:
+                      raise SystemExit("A Log Analytics workspace resource_id is invalid.")
+                  uuid.UUID(resource_id.split("/")[2])
+                  if workspace_id in seen_workspace_ids or resource_id.casefold() in seen_resource_ids:
+                      raise SystemExit("Log Analytics workspaces must not be duplicated.")
+                  seen_workspace_ids.add(workspace_id)
+                  seen_resource_ids.add(resource_id.casefold())
+          PY
       - name: Ensure resource group
         env:
           RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
@@ -99,19 +132,47 @@ jobs:
           STORAGE_NAME: ${{ vars.STORAGE_ACCOUNT_NAME }}
           ENVIRONMENT_NAME: ${{ vars.CONTAINER_APPS_ENVIRONMENT }}
           MONITORING_SUBSCRIPTIONS: ${{ vars.MONITORING_SUBSCRIPTIONS }}
+          LOG_ANALYTICS_WORKSPACES_JSON: ${{ vars.LOG_ANALYTICS_WORKSPACES_JSON }}
         run: |
-          subscriptions=$(python -c 'import json,os; print(json.dumps([s.strip() for s in os.environ["MONITORING_SUBSCRIPTIONS"].split(",") if s.strip()]))')
+          parameter_file=$(mktemp)
+          chmod 600 "$parameter_file"
+          trap 'rm -f "$parameter_file"' EXIT
+          python - "$parameter_file" <<'PY'
+          import json
+          import os
+          import sys
+
+          values = {
+              "appName": os.environ["APP_NAME"],
+              "registryName": os.environ["ACR_NAME"],
+              "storageAccountName": os.environ["STORAGE_NAME"],
+              "environmentName": os.environ["ENVIRONMENT_NAME"],
+              "monitoringSubscriptionIds": [
+                  item.strip()
+                  for item in os.environ["MONITORING_SUBSCRIPTIONS"].split(",")
+                  if item.strip()
+              ],
+              "logAnalyticsWorkspaces": json.loads(
+                  os.environ.get("LOG_ANALYTICS_WORKSPACES_JSON", "") or "[]"
+              ),
+              "applicationImage": "",
+          }
+          document = {
+              "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+              "contentVersion": "1.0.0.0",
+              "parameters": {
+                  name: {"value": value}
+                  for name, value in values.items()
+              },
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as parameters_file:
+              json.dump(document, parameters_file)
+          PY
           az deployment group create \
             --name opsmonitor \
             --resource-group "$RESOURCE_GROUP" \
             --template-file infra/main.bicep \
-            --parameters \
-              "appName=$APP_NAME" \
-              "registryName=$ACR_NAME" \
-              "storageAccountName=$STORAGE_NAME" \
-              "environmentName=$ENVIRONMENT_NAME" \
-              "monitoringSubscriptionIds=$subscriptions" \
-              "applicationImage="
+            --parameters "@$parameter_file"
       - name: Build and push container
         env:
           RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
@@ -137,6 +198,7 @@ jobs:
           BUILD_TIMESTAMP: ${{ steps.build.outputs.timestamp }}
           BOOTSTRAP_REQUIRED: ${{ steps.bootstrap.outputs.required }}
           BOOTSTRAP_ADMIN_TOKEN: ${{ secrets.BOOTSTRAP_ADMIN_TOKEN }}
+          LOG_ANALYTICS_WORKSPACES_JSON: ${{ vars.LOG_ANALYTICS_WORKSPACES_JSON }}
         run: |
           IMAGE="$(az acr show --name "$ACR_NAME" --query loginServer --output tsv)/operations-monitor:$IMAGE_TAG"
           export IMAGE
@@ -153,12 +215,16 @@ jobs:
               for item in os.environ["MONITORING_SUBSCRIPTIONS"].split(",")
               if item.strip()
           ]
+          log_analytics_workspaces = json.loads(
+              os.environ.get("LOG_ANALYTICS_WORKSPACES_JSON", "") or "[]"
+          )
           values = {
               "appName": os.environ["APP_NAME"],
               "registryName": os.environ["ACR_NAME"],
               "storageAccountName": os.environ["STORAGE_NAME"],
               "environmentName": os.environ["ENVIRONMENT_NAME"],
               "monitoringSubscriptionIds": subscriptions,
+              "logAnalyticsWorkspaces": log_analytics_workspaces,
               "applicationImage": os.environ["IMAGE"],
               "appVersion": os.environ["APP_VERSION"],
               "gitSha": os.environ["GIT_SHA"],

@@ -17,6 +17,8 @@ From the repository root:
   -ResourceGroupName 'rg-azure-local-ops' `
   -Location 'eastus' `
   -MonitoringSubscriptionIds @('<cluster-subscription-id>') `
+  -LogAnalyticsWorkspaceIds @('<workspace-guid>') `
+  -LogAnalyticsWorkspaceResourceIds @('/subscriptions/<workspace-subscription-id>/resourceGroups/<workspace-resource-group>/providers/Microsoft.OperationalInsights/workspaces/<workspace-name>') `
   -AdminEmail 'ops-admin@example.com' `
   -AdminDisplayName 'Operations Admin'
 ```
@@ -33,6 +35,8 @@ The script deterministically names ACR and Storage from the subscription, resour
 
 Subsequent runs check the existing app's explicit bootstrap-initialized state, do not reset existing users, and ensure the one-time token is absent. Resource names are stable for the same deployment inputs. Target subscription role assignments are optional by supplying `-MonitoringSubscriptionIds`; every target scope must allow role assignment by the deployment identity.
 
+The optional workspace parameters enable read-only Azure Local Insights collection. Configure Insights and its DCR for each cluster before adding a workspace; this deployment does not install agents or create DCRs. Each configured workspace receives a workspace-scoped Log Analytics Reader assignment for the app identity. The deployment identity must be permitted to create that assignment, including in cross-subscription workspace scopes. Omit both parameters to leave Insights collection unconfigured.
+
 The infrastructure-only deployment mode is also available by omitting `applicationImage`. The two-phase deployment is intentional: it provisions ACR before building and deploying the private image.
 
 ## Container image and configuration
@@ -42,6 +46,7 @@ The root `Dockerfile` builds the Vite frontend and installs the FastAPI backend 
 - `APP_ENV=production`, `APP_VERSION`, `GIT_SHA`, and `BUILD_TIMESTAMP`.
 - Managed-identity Azure Table and Blob endpoints.
 - `AZURE_SUBSCRIPTIONS`, `COLLECTION_INTERVAL_MINUTES`, and `RETENTION_DAYS`.
+- Optional `LOG_ANALYTICS_WORKSPACES`, a JSON array with `workspace_id` and `resource_id` for each Insights-enabled workspace.
 - A one-time `BOOTSTRAP_ADMIN_TOKEN` only during initial setup.
 
 The Container App is HTTPS-only, uses consumption resources, scales from zero to three replicas, and uses an HTTP concurrency rule. The scheduled job defaults to every five minutes and terminates after collection. The collector uses one shared managed identity and a renewable Blob lease. Check runtime support, quota, and API permissions in the target Azure environment before production.
@@ -58,6 +63,8 @@ Add these repository/environment variables:
 - `AZURE_RESOURCE_GROUP`, `AZURE_REGION`
 - `APP_NAME`, `ACR_NAME`, `STORAGE_ACCOUNT_NAME`, `CONTAINER_APPS_ENVIRONMENT`
 - `MONITORING_SUBSCRIPTIONS` as comma-separated subscription IDs
+- Optional `LOG_ANALYTICS_WORKSPACES_JSON`, a JSON array such as:
+  `[{"workspace_id":"<workspace-guid>","resource_id":"/subscriptions/<subscription-guid>/resourceGroups/<resource-group>/providers/Microsoft.OperationalInsights/workspaces/<workspace-name>"}]`
 
 Add the `BOOTSTRAP_ADMIN_TOKEN` Actions secret only for first-time bootstrap. Run the `Deploy` workflow manually and enter the token in the initial setup form to create the administrator. The workflow checks `/api/auth/status` and only requires this secret while bootstrap is uninitialized. After setup, remove the GitHub secret and run Deploy again; that deployment clears the ACA bootstrap secret. Later deployments do not require bootstrap credentials. Deployment parameters, including the token, are passed to Azure CLI through a short-lived, mode-600 file rather than command-line values.
 
@@ -73,7 +80,7 @@ There is no defensible universal monthly amount without a region, cluster count,
 | Container Apps Jobs | Runtime per cluster, retries, interval | Five-minute default; job exits on completion |
 | Storage | Region, Parquet bytes, read/write transactions, lifecycle tier | Standard LRS, Hot then Cool after 90 days, configurable 365-day retention |
 | ACR | Basic registry tier and image retention | Basic; admin account disabled |
-| Logs/monitoring | Ingestion, query frequency, retention | ACA environment logs disabled by default; Azure Local platform metrics are queried only when supported |
+| Logs/monitoring | Workspace ingestion volume, query frequency, retention | ACA environment logs disabled; Azure Local platform metrics have no extra charge; Insights event ingestion and workspace retention are billed by Azure Monitor |
 | Network | Egress and private endpoints | Public HTTPS endpoints by default; private networking is a deployment extension |
 
 Use the Azure Local metrics guide's stated platform metric availability and actual Azure Monitor responses when estimating query volume. Storage grows approximately with `(metric rows per interval × average compressed row size × clusters × intervals/day × retained days)`, while deterministic reruns replace the same batch.
@@ -88,4 +95,4 @@ Use the Azure Local metrics guide's stated platform metric availability and actu
 
 ## Real Azure validation still required
 
-This repository has not been deployed into an Azure subscription. Before production use, validate Container Apps API support and quotas in the chosen region, cross-subscription role assignments, table/blob managed-identity access with shared keys disabled, ACR image pulls, Azure Monitor metric definitions and metric query cadence, cold-start behavior, collector lease renewal, lifecycle policy behavior, and measured cost.
+This repository has not been deployed into an Azure subscription. Before production use, validate Container Apps API support and quotas in the chosen region, cross-subscription role assignments, table/blob managed-identity access with shared keys disabled, ACR image pulls, Azure Monitor metric definitions and metric query cadence, workspace-scoped Log Analytics Reader access, Insights `Event` rows with the expected cluster `_ResourceId` and `RenderedDescription` payloads, Insights/DCR event delay, cold-start behavior, collector lease renewal, lifecycle policy behavior, and measured cost.
