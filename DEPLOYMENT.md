@@ -31,7 +31,7 @@ The script deterministically names ACR and Storage from the subscription, resour
 1. Validates Azure CLI access and selects the deployment subscription.
 2. Creates the resource group and deploys base infrastructure.
 3. Builds the image remotely in ACR and deploys the dashboard and scheduled collector.
-4. Uses a random, one-time bootstrap token to create the initial Platform Admin over HTTPS, then redeploys without that token.
+4. Waits until `/api/version` reports the deployed commit and build timestamp, then uses a random, one-time bootstrap token to create the initial Platform Admin over HTTPS and redeploys without that token.
 5. Prints the application URL and job name.
 
 The Container Apps environment sends console/system logs and metrics through Azure Monitor diagnostic settings to the workspace supplied by `-ContainerAppsLogAnalyticsWorkspaceResourceId`. Use the approved workspace; its existing daily ingestion cap remains managed by the landing zone. This platform logging destination is separate from the optional `LogAnalyticsWorkspaceIds` and `LogAnalyticsWorkspaceResourceIds` parameters below, which configure application queries against Azure Local Insights workspaces.
