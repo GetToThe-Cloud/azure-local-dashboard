@@ -35,7 +35,7 @@ The script deterministically names ACR and Storage from the subscription, resour
 
 Subsequent runs check the existing app's explicit bootstrap-initialized state, do not reset existing users, and ensure the one-time token is absent. Resource names are stable for the same deployment inputs. Target subscription role assignments are optional by supplying `-MonitoringSubscriptionIds`; every target scope must allow role assignment by the deployment identity.
 
-The optional workspace parameters enable read-only Azure Local Insights collection. Configure Insights and its DCR for each cluster before adding a workspace; this deployment does not install agents or create DCRs. Each configured workspace receives a workspace-scoped Log Analytics Reader assignment for the app identity. The deployment identity must be permitted to create that assignment, including in cross-subscription workspace scopes. Omit both parameters to leave Insights collection unconfigured.
+The optional workspace parameters enable read-only Azure Local Insights collection and the on-demand `/api/events` endpoint. Configure Insights and its DCR for each cluster before adding a workspace; this deployment does not install agents or create DCRs. Each configured workspace receives a workspace-scoped Log Analytics Reader assignment for the app identity. The deployment identity must be permitted to create that assignment, including in cross-subscription workspace scopes. Event queries use the workspace's retention and ingestion delay; event history is not copied into Blob Storage. Omit both parameters to leave Insights and event queries unconfigured.
 
 The infrastructure-only deployment mode is also available by omitting `applicationImage`. The two-phase deployment is intentional: it provisions ACR before building and deploying the private image.
 
@@ -45,11 +45,11 @@ The root `Dockerfile` builds the Vite frontend and installs the FastAPI backend 
 
 - `APP_ENV=production`, `APP_VERSION`, `GIT_SHA`, and `BUILD_TIMESTAMP`.
 - Managed-identity Azure Table and Blob endpoints.
-- `AZURE_SUBSCRIPTIONS`, `COLLECTION_INTERVAL_MINUTES`, and `RETENTION_DAYS`.
+- `AZURE_SUBSCRIPTIONS`, `COLLECTION_INTERVAL_MINUTES`, `UPDATE_COLLECTION_INTERVAL_HOURS`, and `RETENTION_DAYS`.
 - Optional `LOG_ANALYTICS_WORKSPACES`, a JSON array with `workspace_id` and `resource_id` for each Insights-enabled workspace.
 - A one-time `BOOTSTRAP_ADMIN_TOKEN` only during initial setup.
 
-The Container App is HTTPS-only, uses consumption resources, scales from zero to three replicas, and uses an HTTP concurrency rule. The scheduled job defaults to every five minutes and terminates after collection. The collector uses one shared managed identity and a renewable Blob lease. Check runtime support, quota, and API permissions in the target Azure environment before production.
+The Container App is HTTPS-only, uses consumption resources, scales from zero to three replicas, and uses an HTTP concurrency rule. The scheduled job defaults to every five minutes and terminates after collection. Metrics and Insights use that cadence; read-only Azure Local update resources are queried every six hours by default (`UPDATE_COLLECTION_INTERVAL_HOURS`, configurable from 1 to 168). The collector uses one shared managed identity and a renewable Blob lease. Check runtime support, quota, API-version availability, and read permissions in the target Azure environment before production.
 
 The default Storage account permits public network access but disables public blob access and shared-key authentication. Configure private endpoints, DNS, and Container Apps VNet integration before using this with storage accounts that require private connectivity.
 

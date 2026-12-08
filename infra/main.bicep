@@ -31,6 +31,11 @@ param logAnalyticsWorkspaces array = []
 @maxValue(60)
 param collectionIntervalMinutes int = 5
 
+@description('Read-only Azure Local update collection interval in hours.')
+@minValue(1)
+@maxValue(168)
+param updateCollectionIntervalHours int = 6
+
 @description('Historical metrics retention in days.')
 @minValue(30)
 @maxValue(3650)
@@ -83,6 +88,10 @@ var baseEnv = [
   {
     name: 'COLLECTION_INTERVAL_MINUTES'
     value: string(collectionIntervalMinutes)
+  }
+  {
+    name: 'UPDATE_COLLECTION_INTERVAL_HOURS'
+    value: string(updateCollectionIntervalHours)
   }
   {
     name: 'RETENTION_DAYS'

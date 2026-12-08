@@ -19,6 +19,7 @@ import {
   Menu,
   Moon,
   Network,
+  PackageCheck,
   Search,
   RefreshCw,
   Server,
@@ -95,6 +96,33 @@ type InsightsMetrics = {
   used_memory_bytes: number | null
 }
 
+type UpdateRecord = {
+  id: string | null
+  name: string | null
+  display_name: string | null
+  version: string | null
+  state: string | null
+  installed_at: string | null
+  health_state: string | null
+  health_check_results: Record<string, unknown>[]
+  package_type: string | null
+  publisher: string | null
+  availability_type: string | null
+  release_link: string | null
+  progress_percentage: number | null
+}
+
+type UpdateRun = {
+  id: string | null
+  name: string | null
+  update_name: string
+  time_started: string | null
+  last_updated_at: string | null
+  duration: string | null
+  state: string | null
+  progress: Record<string, unknown> | null
+}
+
 type Cluster = {
   id: string
   name: string
@@ -114,7 +142,16 @@ type Cluster = {
   current_version: string | null
   available_version?: string | null
   update_status: string
+  update_summary_state?: string | null
+  update_last_checked_at?: string | null
   last_successful_update_at: string | null
+  update_health_state?: string | null
+  updates_collected_at?: string | null
+  update_collection_attempted_at?: string | null
+  update_collection_status?: string
+  update_collection_error?: string | null
+  updates?: UpdateRecord[]
+  update_runs?: UpdateRun[]
   last_collected_at: string | null
   latest_metrics: Record<string, MetricValue>
   latest_metric_series?: MetricSeries[]
@@ -131,6 +168,7 @@ type DashboardData = {
   generated_at: string | null
   last_successful_collection: string | null
   collection_interval_minutes: number
+  update_collection_interval_hours: number
   collection_failures: { cluster_id: string; error: string }[]
   total_clusters: number
   health_counts: Record<string, number>
@@ -141,11 +179,17 @@ type DashboardData = {
   total_storage_bytes: number | null
   used_storage_bytes: number | null
   storage_used_percent: number | null
+  storage_thresholds: StorageThresholds
   active_errors: number | null
   active_warnings: number | null
   updates_available: number | null
   average_uptime_seconds: number | null
   clusters: Cluster[]
+}
+
+type StorageThresholds = {
+  storage_warning_percent: number
+  storage_critical_percent: number
 }
 
 type HistoryRecord = {
@@ -156,6 +200,62 @@ type HistoryRecord = {
   aggregation: string
   value: number
   dimensions_json: string
+}
+
+type MonitoringEvent = {
+  id: string
+  event_id: number
+  severity: 'critical' | 'error' | 'warning'
+  timestamp: string
+  first_seen: string
+  last_seen: string
+  occurrence_count: number
+  cluster_id: string
+  cluster_name: string
+  node: string | null
+  message: string
+  source: string | null
+  resource_id: string
+  raw_properties: Record<string, string | null>
+}
+
+type EventsResponse = {
+  status: 'available' | 'empty' | 'unconfigured' | 'no_clusters' | 'partial' | string
+  source: string
+  queried_at: string | null
+  start: string
+  end: string
+  events: MonitoringEvent[]
+  warnings: string[]
+  reason: string | null
+}
+
+type StoragePoint = {
+  timestamp: string
+  used_bytes: number | null
+  total_bytes: number | null
+  used_percent: number | null
+  available_clusters: number
+  expected_clusters: number
+}
+
+type ClusterStorageSeries = {
+  cluster_id: string
+  cluster_name: string
+  points: Omit<StoragePoint, 'available_clusters' | 'expected_clusters'>[]
+}
+
+type StorageHistory = {
+  status: 'available' | 'empty' | 'no_clusters' | 'partial' | string
+  source: string
+  queried_at: string | null
+  start: string
+  end: string
+  expected_clusters: number
+  clusters: ClusterStorageSeries[]
+  points: StoragePoint[]
+  warnings: string[]
+  reason: string | null
 }
 
 type ApiError = Error & { status?: number; correlationId?: string }
@@ -169,8 +269,15 @@ type VersionInfo = {
 type CollectorStatus = {
   generated_at: string | null
   last_successful_collection: string | null
+  update_collection_interval_hours: number
   collection_failures: { cluster_id: string; error: string }[]
+  update_collection_failures: { cluster_id: string; error: string }[]
   configured_subscriptions: number
+}
+
+type MonitoringSettings = StorageThresholds & {
+  updated_at: string | null
+  updated_by: string | null
 }
 
 type AdminUser = {
@@ -194,6 +301,7 @@ const EMPTY_DASHBOARD: DashboardData = {
   generated_at: null,
   last_successful_collection: null,
   collection_interval_minutes: 5,
+  update_collection_interval_hours: 6,
   collection_failures: [],
   total_clusters: 0,
   health_counts: { healthy: 0, warning: 0, critical: 0, unknown: 0 },
@@ -204,6 +312,7 @@ const EMPTY_DASHBOARD: DashboardData = {
   total_storage_bytes: null,
   used_storage_bytes: null,
   storage_used_percent: null,
+  storage_thresholds: { storage_warning_percent: 75, storage_critical_percent: 85 },
   active_errors: null,
   active_warnings: null,
   updates_available: null,
@@ -401,6 +510,43 @@ function App() {
     },
     enabled: Boolean(user && clusterId),
   })
+  const eventSeverity = url.searchParams.get('severity') || 'all'
+  const eventClusterId = url.pathname === '/events'
+    ? url.searchParams.get('cluster_id') || ''
+    : clusterId && url.searchParams.get('tab') === 'events' ? clusterId : ''
+  const eventsEnabled = url.pathname === '/'
+    || url.pathname === '/events'
+    || Boolean(clusterId && url.searchParams.get('tab') === 'events')
+  const eventParams = new URLSearchParams({
+    start: historyWindow.start.toISOString(),
+    end: historyWindow.end.toISOString(),
+    severity: eventSeverity,
+    limit: url.pathname === '/' ? '20' : '250',
+  })
+  if (eventClusterId) eventParams.set('cluster_id', eventClusterId)
+  const eventsQuery = useQuery({
+    queryKey: ['events', eventClusterId, eventSeverity, historyWindow.start.toISOString(), historyWindow.end.toISOString()],
+    queryFn: () => api<EventsResponse>(`/api/events?${eventParams.toString()}`),
+    enabled: Boolean(user && eventsEnabled),
+    refetchInterval: 5 * 60 * 1000,
+  })
+  const storageClusterId = url.pathname === '/storage'
+    ? url.searchParams.get('cluster_id') || ''
+    : clusterId && url.searchParams.get('tab') === 'storage' ? clusterId : ''
+  const storageEnabled = url.pathname === '/'
+    || url.pathname === '/storage'
+    || Boolean(clusterId && url.searchParams.get('tab') === 'storage')
+  const storageParams = new URLSearchParams({
+    start: historyWindow.start.toISOString(),
+    end: historyWindow.end.toISOString(),
+  })
+  if (storageClusterId) storageParams.set('cluster_id', storageClusterId)
+  const storageQuery = useQuery({
+    queryKey: ['storage-history', storageClusterId, historyWindow.start.toISOString(), historyWindow.end.toISOString()],
+    queryFn: () => api<StorageHistory>(`/api/storage/history?${storageParams.toString()}`),
+    enabled: Boolean(user && storageEnabled),
+    refetchInterval: 5 * 60 * 1000,
+  })
   const versionQuery = useQuery({
     queryKey: ['version'],
     queryFn: () => api<VersionInfo>('/api/version'),
@@ -423,6 +569,21 @@ function App() {
     queryFn: () => api<AuditRecord[]>('/api/admin/audit'),
     enabled: Boolean(user && isPlatformAdmin && url.pathname === '/admin/audit'),
   })
+  const monitoringSettingsQuery = useQuery({
+    queryKey: ['monitoring-settings'],
+    queryFn: () => api<MonitoringSettings>('/api/admin/monitoring-settings'),
+    enabled: Boolean(user && isOperationsAdmin && url.pathname === '/collector'),
+  })
+
+  async function saveMonitoringSettings(settings: StorageThresholds) {
+    const updated = await api<MonitoringSettings>('/api/admin/monitoring-settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    })
+    queryClient.setQueryData(['monitoring-settings'], updated)
+    await queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+    return updated
+  }
 
   async function handleLogin(email: string, password: string) {
     setLoading(true)
@@ -550,7 +711,7 @@ function App() {
           <NavItem href="/vms" active={url.pathname === '/vms'} icon={<Cpu size={17} />} label={t('virtualMachines')} onNavigate={navigate} />
           <NavItem href="/storage" active={url.pathname === '/storage'} icon={<HardDrive size={17} />} label={t('storage')} onNavigate={navigate} />
           <NavItem href="/events" active={url.pathname === '/events'} icon={<TriangleAlert size={17} />} label={t('events')} onNavigate={navigate} badge={null} />
-          <NavItem href="/updates" active={url.pathname === '/updates'} icon={<FileClock size={17} />} label={t('updates')} onNavigate={navigate} badge={null} violet />
+          <NavItem href="/updates" active={url.pathname === '/updates'} icon={<FileClock size={17} />} label={t('updates')} onNavigate={navigate} badge={dashboard.updates_available} violet />
           {isOperationsAdmin && (
             <section className="nav-section">
               <h2>{t('administration')}</h2>
@@ -682,17 +843,32 @@ function App() {
             ) : selectedCluster ? (
               <ClusterDetail
                 cluster={selectedCluster}
+                storageThresholds={dashboard.storage_thresholds}
                 history={historyQuery.data?.records ?? []}
+                events={eventsQuery.data}
+                eventsLoading={eventsQuery.isLoading}
+                eventsError={eventsQuery.isError ? eventsQuery.error : undefined}
+                eventSeverity={eventSeverity}
+                storageHistory={storageQuery.data}
+                storageLoading={storageQuery.isLoading}
+                storageError={storageQuery.isError ? storageQuery.error : undefined}
                 historyUnavailable={historyQuery.isError}
                 historyError={historyQuery.error}
                 historyLoading={historyQuery.isLoading}
                 range={range}
                 tab={url.searchParams.get('tab') || 'overview'}
                 collectionIntervalMinutes={dashboard.collection_interval_minutes}
+                updateCollectionIntervalMinutes={dashboard.update_collection_interval_hours * 60}
                 onBack={() => navigate('/clusters')}
                 onTabChange={(tab) => updateQuery('tab', tab)}
                 onOpenDetail={(title, body) => setSelectedDetail({ title, body })}
+                onOpenEvent={(event) => setSelectedDetail({ title: `Event ${event.event_id}`, body: JSON.stringify(event, null, 2) })}
                 onHistoryRetry={() => void historyQuery.refetch()}
+                onEventsRetry={() => void eventsQuery.refetch()}
+                onOpenRoute={navigate}
+                onSeverityChange={(value) => navigate(`/clusters/${encodeURIComponent(clusterId)}?tab=events${value === 'all' ? '' : `&severity=${value}`}`)}
+                onStorageRetry={() => void storageQuery.refetch()}
+                onStoragePoint={(timestamp) => navigate(storageDateRoute(timestamp, `/clusters/${encodeURIComponent(clusterId)}?tab=storage`))}
               />
             ) : clusterQuery.isError ? (
               <ErrorState error={clusterQuery.error} onRetry={() => void clusterQuery.refetch()} />
@@ -709,15 +885,37 @@ function App() {
               route={url.pathname}
               searchTerm={searchTerm}
               collectionIntervalMinutes={dashboard.collection_interval_minutes}
+              updateCollectionIntervalMinutes={dashboard.update_collection_interval_hours * 60}
               staleLimitMs={staleLimitMs}
+              events={eventsQuery.data}
+              eventsLoading={eventsQuery.isLoading}
+              eventsError={eventsQuery.error}
+              eventsUnavailable={eventsQuery.isError}
+              eventSeverity={eventSeverity}
+              storageHistory={storageQuery.data}
+              storageLoading={storageQuery.isLoading}
+              storageError={storageQuery.error}
+              storageUnavailable={storageQuery.isError}
               onFilterChange={(field, value) => updateQuery(field === 'resourceGroup' ? 'resource_group' : field, value)}
               onSelectCluster={(cluster) => navigate(`/clusters/${encodeURIComponent(cluster.id)}?range=${encodeURIComponent(range)}&tab=overview`)}
               onOpenRoute={navigate}
+              onOpenEvent={(event) => setSelectedDetail({ title: `Event ${event.event_id}`, body: JSON.stringify(event, null, 2) })}
+              onEventsRetry={() => void eventsQuery.refetch()}
+              onSeverityChange={(value) => navigate(`/events${value === 'all' ? '' : `?severity=${value}`}`)}
+              onStorageRetry={() => void storageQuery.refetch()}
+              onStoragePoint={(timestamp) => navigate(storageDateRoute(timestamp))}
               onRefresh={() => void dashboardQuery.refetch()}
             />
           ) : url.pathname === '/collector' ? (
             isOperationsAdmin
-              ? <CollectorPage query={collectorQuery} onRetry={() => void collectorQuery.refetch()} interval={dashboard.collection_interval_minutes} />
+              ? <CollectorPage
+                  query={collectorQuery}
+                  onRetry={() => void collectorQuery.refetch()}
+                  interval={dashboard.collection_interval_minutes}
+                  settingsQuery={monitoringSettingsQuery}
+                  onSettingsRetry={() => void monitoringSettingsQuery.refetch()}
+                  onSaveSettings={saveMonitoringSettings}
+                />
               : <EmptyState title={t('noPermission')} reason="This page requires the Operations Admin role." />
           ) : url.pathname === '/admin/users' ? (
             isPlatformAdmin
@@ -732,7 +930,25 @@ function App() {
           ) : dashboardQuery.isLoading ? (
             <DetailSkeleton />
           ) : (
-            <UnavailablePage path={url.pathname} onOpenRoute={navigate} data={dashboard} />
+            <UnavailablePage
+              path={url.pathname}
+              onOpenRoute={navigate}
+              data={dashboard}
+              events={eventsQuery.data}
+              eventsLoading={eventsQuery.isLoading}
+              eventsError={eventsQuery.error}
+              eventsUnavailable={eventsQuery.isError}
+              eventSeverity={eventSeverity}
+              storageHistory={storageQuery.data}
+              storageLoading={storageQuery.isLoading}
+              storageError={storageQuery.error}
+              storageUnavailable={storageQuery.isError}
+              onEventsRetry={() => void eventsQuery.refetch()}
+              onOpenEvent={(event) => setSelectedDetail({ title: `Event ${event.event_id}`, body: JSON.stringify(event, null, 2) })}
+              onSeverityChange={(value) => updateQuery('severity', value === 'all' ? '' : value)}
+              onStorageRetry={() => void storageQuery.refetch()}
+              onStoragePoint={(timestamp) => navigate(storageDateRoute(timestamp))}
+            />
           )}
         </main>
 
@@ -830,30 +1046,45 @@ export function DataFreshness({
   source,
   timestamp,
   intervalMinutes,
+  timestampLabel,
 }: {
   source: string
   timestamp: string | null
   intervalMinutes: number
+  timestampLabel?: string
 }) {
   const currentTime = useCurrentTime()
   const age = timestamp ? currentTime - Date.parse(timestamp) : Number.NaN
   const stale = !Number.isFinite(age) || age > intervalMinutes * 2 * 60_000
+  const freshnessLabel = timestampLabel || t('collected')
   const label = timestamp ? formatDate(timestamp) : t('notCollected')
   return (
-    <div className={`data-freshness ${stale ? 'data-freshness-stale' : ''}`} title={`${t('source')}: ${source}; ${t('collected')}: ${label}`}>
+    <div className={`data-freshness ${stale ? 'data-freshness-stale' : ''}`} title={`${t('source')}: ${source}; ${freshnessLabel}: ${label}`}>
       <span>{t('source')}: {source}</span>
-      <span>{t('collected')}: {label}</span>
+      <span>{freshnessLabel}: {label}</span>
       {stale && <strong><AlertTriangle size={12} /> Stale</strong>}
     </div>
   )
 }
 
-export function StorageMeter({ percent, usedBytes, totalBytes }: {
+export function StorageMeter({
+  percent,
+  usedBytes,
+  totalBytes,
+  warningThreshold,
+  criticalThreshold,
+}: {
   percent: number | null
   usedBytes: number | null
   totalBytes: number | null
+  warningThreshold: number
+  criticalThreshold: number
 }) {
-  const threshold = percent === null ? 'unknown' : percent >= 85 ? 'critical' : percent >= 75 ? 'warning' : 'healthy'
+  const threshold = percent === null
+    ? 'unknown'
+    : percent >= criticalThreshold
+      ? 'critical'
+      : percent >= warningThreshold ? 'warning' : 'healthy'
   return (
     <div className="storage-meter" title={percent === null ? 'Unavailable: no capacity metric in Log Analytics' : `${formatOptionalBytes(usedBytes)} / ${formatOptionalBytes(totalBytes)}`}>
       <div className="storage-meter-label"><span>Storage</span><strong>{percent === null ? '—' : `${formatNumber(percent)}%`}</strong></div>
@@ -907,19 +1138,44 @@ export function UpdateBadge({
   status,
   currentVersion,
   availableVersion,
+  collectionStatus,
+  collectionError,
   onClick,
 }: {
   status: string
   currentVersion: string | null
   availableVersion?: string | null
+  collectionStatus?: string
+  collectionError?: string | null
   onClick: () => void
 }) {
   const label = status === 'available'
     ? `Update available: ${currentVersion ?? '—'} → ${availableVersion ?? '—'}`
-    : status === 'up_to_date' ? 'Up-to-date' : t('statusUnknown')
-  const tone = status === 'available' ? 'update-available' : status === 'up_to_date' ? 'update-current' : 'update-unknown'
+    : status === 'up_to_date'
+      ? 'Up-to-date'
+      : status === 'in_progress'
+        ? 'Update in progress'
+        : status === 'failed'
+          ? 'Update requires attention'
+          : t('statusUnknown')
+  const tone = status === 'available'
+    ? 'update-available'
+    : status === 'up_to_date'
+      ? 'update-current'
+      : status === 'in_progress'
+        ? 'update-in-progress'
+        : status === 'failed'
+          ? 'update-failed'
+          : 'update-unknown'
+  const title = collectionStatus === 'permission_denied'
+    ? 'No rights: the collector cannot read Azure Local update resources.'
+    : collectionStatus === 'collection_failed'
+      ? `Update query failed: ${collectionError ?? 'unknown error'}`
+      : status === 'unavailable'
+        ? 'Unavailable: update data has not been collected'
+        : label
   return (
-    <button className={`update-badge ${tone}`} onClick={onClick} title={status === 'unavailable' ? 'Unavailable: update data has not been collected' : label}>
+    <button className={`update-badge ${tone}`} onClick={onClick} title={title}>
       <CircleHelp size={14} /> {label}
     </button>
   )
@@ -930,9 +1186,9 @@ export function Timeline({
   emptyReason,
   onSelect,
 }: {
-  items: { id: string; label: string; timestamp: string; status: string; detail: string }[]
+  items: TimelineItem[]
   emptyReason: string
-  onSelect: (item: { id: string; label: string; timestamp: string; status: string; detail: string }) => void
+  onSelect: (item: TimelineItem) => void
 }) {
   if (!items.length) return <EmptyState title="No update history" reason={emptyReason} />
   return (
@@ -946,6 +1202,50 @@ export function Timeline({
       ))}
     </div>
   )
+}
+
+type TimelineItem = {
+  id: string
+  label: string
+  timestamp: string
+  status: string
+  detail: string
+}
+
+function updateTimelineItems(cluster: Cluster): TimelineItem[] {
+  const runs = (cluster.update_runs ?? []).map((run, index) => {
+    const state = run.state ?? 'Unknown'
+    const normalizedState = state.toLocaleLowerCase('en-US')
+    return {
+      id: run.id ?? `${run.update_name}:${run.time_started ?? index}`,
+      label: `${run.update_name} · ${state}`,
+      timestamp: run.time_started ?? run.last_updated_at ?? '',
+      status: ['failed', 'failure'].includes(normalizedState)
+        ? 'failed'
+        : ['succeeded', 'success'].includes(normalizedState)
+          ? 'success'
+          : ['inprogress', 'in_progress'].includes(normalizedState)
+            ? 'in-progress'
+            : 'unknown',
+      detail: JSON.stringify({
+        state: run.state,
+        time_started: run.time_started,
+        last_updated_at: run.last_updated_at,
+        duration: run.duration,
+        progress: run.progress,
+      }, null, 2),
+    }
+  })
+  const installed = (cluster.updates ?? [])
+    .filter((update) => update.installed_at)
+    .map((update, index) => ({
+      id: `${update.id ?? update.name ?? 'update'}:installed:${index}`,
+      label: `${update.display_name ?? update.version ?? update.name ?? 'Update'} · Installed`,
+      timestamp: update.installed_at ?? '',
+      status: 'success',
+      detail: JSON.stringify(update, null, 2),
+    }))
+  return [...runs, ...installed].sort((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp))
 }
 
 export function ChartPlaceholder({
@@ -974,8 +1274,97 @@ export function ChartPlaceholder({
   )
 }
 
-function TrendChart(props: Omit<Parameters<typeof ChartPlaceholder>[0], 'title'>) {
-  return <ChartPlaceholder {...props} title="Storage trend" />
+export function TrendChart({
+  result,
+  loading,
+  error,
+  intervalMinutes,
+  onRetry,
+  onPoint,
+}: {
+  result?: StorageHistory
+  loading: boolean
+  error: unknown
+  intervalMinutes: number
+  onRetry: () => void
+  onPoint: (timestamp: string) => void
+}) {
+  const points = result?.points ?? []
+  const hasData = points.some((point) => point.used_bytes !== null || point.total_bytes !== null)
+  return (
+    <section className="detail-panel chart-panel storage-trend-panel">
+      <div className="panel-title-row">
+        <div><h2>Storage trend</h2><p>Used vs. total capacity from aligned Azure Monitor measurements.</p></div>
+      </div>
+      {result?.status === 'partial' && (
+        <div className="warning-banner" role="status">
+          <AlertTriangle size={16} /><span>{result.warnings.join('. ') || 'Some storage measurements are incomplete.'}</span>
+        </div>
+      )}
+      {loading ? (
+        <div className="chart-empty"><span className="loading-line" /> Loading storage history…</div>
+      ) : error ? (
+        <ErrorState error={error} onRetry={onRetry} />
+      ) : result?.status === 'no_clusters' ? (
+        <div className="chart-empty"><CircleHelp size={20} /><span>No accessible clusters are available.</span></div>
+      ) : !hasData ? (
+        <div className="chart-empty"><CircleHelp size={20} /><span>{result?.reason || 'Storage history has not been collected for this period.'}</span></div>
+      ) : (
+        <>
+          <div className="chart-wrap" role="img" aria-label="Storage capacity and used bytes over time">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart
+                data={points}
+                onClick={(state) => {
+                  if (typeof state.activeLabel === 'string') onPoint(state.activeLabel)
+                }}
+              >
+                <CartesianGrid strokeDasharray="3 5" vertical={false} stroke="var(--chart-grid)" />
+                <XAxis dataKey="timestamp" tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 9 }} tickFormatter={(value: string) => formatChartTime(value)} />
+                <YAxis tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 9 }} tickFormatter={(value: number) => formatOptionalBytes(value)} />
+                <Tooltip
+                  contentStyle={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 9, color: 'var(--text)' }}
+                  labelFormatter={(value) => formatDate(String(value))}
+                  formatter={(value, name) => [value === null || value === undefined ? '—' : formatOptionalBytes(Number(value)), String(name)]}
+                />
+                <Line
+                  dataKey="used_bytes"
+                  name="Used"
+                  stroke="var(--accent)"
+                  strokeWidth={2}
+                  dot={{ r: 2 }}
+                  connectNulls={false}
+                  activeDot={{ r: 4 }}
+                />
+                <Line
+                  dataKey="total_bytes"
+                  name="Capacity"
+                  stroke="var(--accent2)"
+                  strokeWidth={2}
+                  dot={{ r: 2 }}
+                  connectNulls={false}
+                  activeDot={{ r: 4 }}
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+          <div className="sr-only" aria-label="Storage trend data points">
+            {points.map((point) => (
+              <button key={point.timestamp} onClick={() => onPoint(point.timestamp)}>
+                Open storage view at {formatDate(point.timestamp)}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+      <DataFreshness
+        source={result?.source || 'Azure Monitor Metrics'}
+        timestamp={result?.queried_at ?? null}
+        intervalMinutes={intervalMinutes}
+        timestampLabel={result?.queried_at ? 'Last checked' : undefined}
+      />
+    </section>
+  )
 }
 
 function StackedBarChart(props: Omit<Parameters<typeof ChartPlaceholder>[0], 'title'>) {
@@ -987,25 +1376,102 @@ function SeverityDonut(props: Omit<Parameters<typeof ChartPlaceholder>[0], 'titl
 }
 
 export function EventsTable({
-  timestamp,
+  result,
   intervalMinutes,
   onOpenRoute,
+  onOpenEvent,
+  onRetry,
+  selectedSeverity = 'all',
+  onSeverityChange,
+  loading = false,
+  error,
 }: {
-  timestamp: string | null
+  result?: EventsResponse
   intervalMinutes: number
   onOpenRoute: (path: string) => void
+  onOpenEvent: (event: MonitoringEvent) => void
+  onRetry: () => void
+  selectedSeverity?: string
+  onSeverityChange?: (severity: string) => void
+  loading?: boolean
+  error?: unknown
 }) {
+  const queryError = error as ApiError | undefined
+  const events = result?.events ?? []
   return (
     <section className="detail-panel events-panel">
       <div className="panel-title-row">
-        <div><h2>Recent errors & warnings</h2><p>Event history is not available from the current API.</p></div>
+        <div><h2>Recent errors & warnings</h2><p>Read-only Azure Local health events from Log Analytics.</p></div>
         <button className="text-button" onClick={() => onOpenRoute('/events')}>All events <ChevronRight size={14} /></button>
       </div>
-      <div className="event-empty">
-        <CircleHelp size={18} />
-        <span>{t('noEvents')}. Unavailable: the API does not provide event history.</span>
-      </div>
-      <DataFreshness source="Azure Local Insights" timestamp={timestamp} intervalMinutes={intervalMinutes} />
+      {onSeverityChange && (
+        <div className="event-filters" aria-label="Filter by severity">
+          {[
+            ['all', 'All'],
+            ['critical', 'Critical'],
+            ['error', 'Errors'],
+            ['warning', 'Warnings'],
+          ].map(([value, label]) => (
+            <button
+              key={value}
+              className={selectedSeverity === value ? 'event-filter-active' : ''}
+              aria-pressed={selectedSeverity === value}
+              onClick={() => onSeverityChange(value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+      {result?.status === 'partial' && (
+        <div className="warning-banner" role="status">
+          <AlertTriangle size={16} /><span>Some configured workspaces could not be queried; the results are partial.</span>
+        </div>
+      )}
+      {loading ? (
+        <div className="event-empty" aria-label="Loading events"><span className="loading-line" /> Loading events…</div>
+      ) : error ? (
+        <div className="event-empty event-error" role="alert">
+          <CircleHelp size={18} />
+          <span>{queryError?.message || 'Event query failed'}{queryError?.correlationId ? ` · Correlation ID: ${queryError.correlationId}` : ''}</span>
+          <button className="button button-secondary" onClick={onRetry}>{t('retry')}</button>
+        </div>
+      ) : result?.status === 'unconfigured' ? (
+        <div className="event-empty"><CircleHelp size={18} /><span>Unavailable: no Log Analytics workspace is configured.</span></div>
+      ) : result?.status === 'no_clusters' ? (
+        <div className="event-empty"><CircleHelp size={18} /><span>No accessible clusters are available.</span></div>
+      ) : events.length === 0 ? (
+        <div className="event-empty"><CircleHelp size={18} /><span>{result?.reason || t('noEvents')}</span></div>
+      ) : (
+        <>
+          <div className="inventory-table event-table">
+            <div className="inventory-row inventory-heading event-table-row">
+              <span>Severity</span><span>Time</span><span>Cluster</span><span>Node</span><span>Message</span><span>Source</span>
+            </div>
+            {events.map((event) => (
+              <button
+                className="inventory-row inventory-row-button event-table-row"
+                key={event.id}
+                onClick={() => onOpenEvent(event)}
+                aria-label={`Open ${event.severity} event for ${event.cluster_name}: ${event.message}`}
+              >
+                <span><StatusPill status={event.severity} /></span>
+                <span>{formatDate(event.last_seen)}</span>
+                <span>{event.cluster_name}</span>
+                <span>{event.node || '—'}</span>
+                <span className="event-message">{event.message || '—'}</span>
+                <span>{event.source || '—'}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+      <DataFreshness
+        source={result?.source || 'Log Analytics Event table'}
+        timestamp={result?.queried_at ?? null}
+        intervalMinutes={intervalMinutes}
+        timestampLabel={result?.queried_at ? 'Last checked' : undefined}
+      />
     </section>
   )
 }
@@ -1024,6 +1490,15 @@ export function DetailDrawer({ title, body, onClose }: { title: string; body: st
 
 function Dashboard({
   data,
+  events,
+  eventsLoading,
+  eventsError,
+  eventSeverity,
+  eventsUnavailable,
+  storageHistory,
+  storageLoading,
+  storageError,
+  storageUnavailable,
   loading,
   filters,
   subscriptions,
@@ -1031,13 +1506,28 @@ function Dashboard({
   route,
   searchTerm,
   collectionIntervalMinutes,
+  updateCollectionIntervalMinutes,
   staleLimitMs,
   onFilterChange,
   onSelectCluster,
   onOpenRoute,
+  onOpenEvent,
+  onEventsRetry,
+  onSeverityChange,
+  onStorageRetry,
+  onStoragePoint,
   onRefresh,
 }: {
   data: DashboardData
+  events?: EventsResponse
+  eventsLoading: boolean
+  eventsError: unknown
+  eventsUnavailable: boolean
+  eventSeverity: string
+  storageHistory?: StorageHistory
+  storageLoading: boolean
+  storageError: unknown
+  storageUnavailable: boolean
   loading: boolean
   filters: { subscription: string; resourceGroup: string; health: string }
   subscriptions: string[]
@@ -1045,10 +1535,16 @@ function Dashboard({
   route: string
   searchTerm: string
   collectionIntervalMinutes: number
+  updateCollectionIntervalMinutes: number
   staleLimitMs: number
   onFilterChange: (field: 'subscription' | 'resourceGroup' | 'health', value: string) => void
   onSelectCluster: (cluster: Cluster) => void
   onOpenRoute: (path: string) => void
+  onOpenEvent: (event: MonitoringEvent) => void
+  onEventsRetry: () => void
+  onSeverityChange: (severity: string) => void
+  onStorageRetry: () => void
+  onStoragePoint: (timestamp: string) => void
   onRefresh: () => void
 }) {
   const clusters = data.clusters.filter((cluster) => {
@@ -1099,11 +1595,28 @@ function Dashboard({
             </button>
           )}
           <div className="charts-grid" aria-label="Monitoring charts">
-            <TrendChart description="No storage history is available for this period." source="Azure Monitor Metrics" timestamp={data.last_successful_collection} intervalMinutes={collectionIntervalMinutes} target="/storage" onOpenRoute={onOpenRoute} />
+            <TrendChart
+              result={storageHistory}
+              loading={storageLoading}
+              error={storageUnavailable ? storageError : undefined}
+              intervalMinutes={collectionIntervalMinutes}
+              onRetry={onStorageRetry}
+              onPoint={onStoragePoint}
+            />
             <StackedBarChart description="Event history is not collected." source="Azure Local Insights" timestamp={null} intervalMinutes={collectionIntervalMinutes} target="/events" onOpenRoute={onOpenRoute} />
             <SeverityDonut description="No event data is available to show severity distribution." source="Azure Local Insights" timestamp={null} intervalMinutes={collectionIntervalMinutes} target="/events" onOpenRoute={onOpenRoute} />
           </div>
-          <EventsTable timestamp={null} intervalMinutes={collectionIntervalMinutes} onOpenRoute={onOpenRoute} />
+          <EventsTable
+            result={events}
+            intervalMinutes={collectionIntervalMinutes}
+            onOpenRoute={onOpenRoute}
+            onOpenEvent={onOpenEvent}
+            onRetry={onEventsRetry}
+            selectedSeverity={eventSeverity}
+            onSeverityChange={onSeverityChange}
+            loading={eventsLoading}
+            error={eventsUnavailable ? eventsError : undefined}
+          />
         </>
         )
       )}
@@ -1157,7 +1670,9 @@ function Dashboard({
               <ClusterTile
                 key={cluster.id}
                 cluster={cluster}
+                storageThresholds={data.storage_thresholds}
                 collectionIntervalMinutes={collectionIntervalMinutes}
+                updateCollectionIntervalMinutes={updateCollectionIntervalMinutes}
                 staleLimitMs={staleLimitMs}
                 onSelect={() => onSelectCluster(cluster)}
                 onOpenRoute={onOpenRoute}
@@ -1172,13 +1687,17 @@ function Dashboard({
 
 export function ClusterTile({
   cluster,
+  storageThresholds,
   collectionIntervalMinutes,
+  updateCollectionIntervalMinutes,
   staleLimitMs,
   onSelect,
   onOpenRoute,
 }: {
   cluster: Cluster
+  storageThresholds: StorageThresholds
   collectionIntervalMinutes: number
+  updateCollectionIntervalMinutes: number
   staleLimitMs: number
   onSelect: () => void
   onOpenRoute: (path: string) => void
@@ -1212,12 +1731,37 @@ export function ClusterTile({
         <button onClick={() => onOpenRoute(`${path}?tab=events&severity=warning`)} className="metric-warning"><span>Warnings</span><strong title={cluster.active_warnings === null ? 'Unavailable: no event metrics in Log Analytics' : undefined}>{formatOptional(cluster.active_warnings)}</strong></button>
       </div>
       <button className="storage-action" onClick={() => onOpenRoute(`${path}?tab=storage`)}>
-        <StorageMeter percent={storagePercent} usedBytes={cluster.used_storage_bytes} totalBytes={cluster.total_storage_bytes} />
+        <StorageMeter
+          percent={storagePercent}
+          usedBytes={cluster.used_storage_bytes}
+          totalBytes={cluster.total_storage_bytes}
+          warningThreshold={storageThresholds.storage_warning_percent}
+          criticalThreshold={storageThresholds.storage_critical_percent}
+        />
       </button>
       <div className="cluster-footer-actions">
-        <UpdateBadge status={cluster.update_status} currentVersion={cluster.current_version} availableVersion={cluster.available_version} onClick={() => onOpenRoute(`${path}?tab=updates`)} />
+        <UpdateBadge
+          status={cluster.update_status}
+          currentVersion={cluster.current_version}
+          availableVersion={cluster.available_version}
+          collectionStatus={cluster.update_collection_status}
+          collectionError={cluster.update_collection_error}
+          onClick={() => onOpenRoute(`${path}?tab=updates`)}
+        />
         <span className="uptime-value" title="Not collected yet">Uptime —</span>
       </div>
+      <button
+        className="text-button last-update-link"
+        onClick={() => onOpenRoute(`${path}?tab=updates`)}
+        title={cluster.last_successful_update_at ? 'Source: Azure Local update summary' : 'Unavailable: Azure did not report lastUpdated'}
+      >
+        <Clock3 size={13} /> Last successful update: {formatDate(cluster.last_successful_update_at)}
+      </button>
+      <DataFreshness
+        source="Azure Local Updates API"
+        timestamp={cluster.updates_collected_at ?? null}
+        intervalMinutes={updateCollectionIntervalMinutes}
+      />
       <DataFreshness source="Azure Local collector" timestamp={cluster.last_collected_at} intervalMinutes={collectionIntervalMinutes} />
     </article>
   )
@@ -1225,35 +1769,66 @@ export function ClusterTile({
 
 function ClusterDetail({
   cluster,
+  storageThresholds,
   history,
+  events,
+  eventsLoading,
+  eventsError,
+  eventSeverity,
+  storageHistory,
+  storageLoading,
+  storageError,
   historyUnavailable,
   historyError,
   historyLoading,
   range,
   tab,
   collectionIntervalMinutes,
+  updateCollectionIntervalMinutes,
   onBack,
   onTabChange,
   onOpenDetail,
+  onOpenEvent,
   onHistoryRetry,
+  onEventsRetry,
+  onOpenRoute,
+  onSeverityChange,
+  onStorageRetry,
+  onStoragePoint,
 }: {
   cluster: Cluster
+  storageThresholds: StorageThresholds
   history: HistoryRecord[]
+  events?: EventsResponse
+  eventsLoading: boolean
+  eventsError: unknown
+  eventSeverity: string
+  storageHistory?: StorageHistory
+  storageLoading: boolean
+  storageError: unknown
   historyUnavailable: boolean
   historyError: unknown
   historyLoading: boolean
   range: string
   tab: string
   collectionIntervalMinutes: number
+  updateCollectionIntervalMinutes: number
   onBack: () => void
   onTabChange: (tab: string) => void
   onOpenDetail: (title: string, body: string) => void
+  onOpenEvent: (event: MonitoringEvent) => void
   onHistoryRetry: () => void
+  onEventsRetry: () => void
+  onOpenRoute: (path: string) => void
+  onSeverityChange: (severity: string) => void
+  onStorageRetry: () => void
+  onStoragePoint: (timestamp: string) => void
 }) {
   const cpuHistory = buildCpuHistory(history)
   const latestMetricSeries = cluster.latest_metric_series ?? []
   const nodes = cluster.nodes ?? []
   const volumes = cluster.volumes ?? []
+  const updateHistory = updateTimelineItems(cluster)
   const hasInsightsSnapshot = ['available', 'stale'].includes(cluster.insights_status ?? '')
     || (cluster.insights_status === 'collection_failed' && Boolean(cluster.insights_reported_at))
   const metricSeries: MetricSeries[] = latestMetricSeries.length
@@ -1263,6 +1838,31 @@ function ClusterDetail({
         metric_name,
         dimensions_json: '{}',
       }))
+  const updateBannerTone = cluster.update_status === 'available'
+    ? 'available'
+    : cluster.update_status === 'up_to_date'
+      ? 'current'
+      : cluster.update_status === 'failed'
+        ? 'failed'
+        : cluster.update_status === 'in_progress'
+          ? 'in-progress'
+          : 'unknown'
+  const updateBannerTitle = cluster.update_status === 'available'
+    ? `Update available: ${cluster.available_version ?? 'version unavailable'}`
+    : cluster.update_status === 'up_to_date'
+      ? 'Up to date'
+      : cluster.update_status === 'failed'
+        ? 'Update requires attention'
+        : cluster.update_status === 'in_progress'
+          ? 'Update in progress'
+          : t('statusUnknown')
+  const updateBannerNote = cluster.update_collection_status === 'permission_denied'
+    ? 'No rights: the collector cannot read Azure Local update resources.'
+    : cluster.update_collection_status === 'collection_failed'
+      ? `The latest update query failed (${cluster.update_collection_error ?? 'unknown error'}); the previous snapshot, if any, remains visible.`
+      : cluster.update_collection_status === 'unavailable'
+        ? 'The update summary is unavailable for this cluster.'
+        : `Current version: ${cluster.current_version ?? '—'} · Last checked by Azure: ${formatDate(cluster.update_last_checked_at ?? null)}`
 
   function exportCsv() {
     const rows = [
@@ -1312,11 +1912,11 @@ function ClusterDetail({
         </div>
       </div>
 
-      <div className={`update-banner update-${cluster.update_status === 'available' ? 'available' : cluster.update_status === 'up_to_date' ? 'current' : 'unknown'}`}>
+      <div className={`update-banner update-${updateBannerTone}`}>
         <CircleHelp size={18} />
         <div>
-          <strong>{cluster.update_status === 'available' ? `Update available: ${cluster.current_version ?? '—'}` : cluster.update_status === 'up_to_date' ? 'Up to date' : t('statusUnknown')}</strong>
-          <span>{cluster.update_status === 'available' || cluster.update_status === 'up_to_date' ? `Last checked: ${formatDate(cluster.last_collected_at)}` : 'Update data is not collected by the current API.'}</span>
+          <strong>{updateBannerTitle}</strong>
+          <span>{updateBannerNote}</span>
         </div>
         <button className="text-button" onClick={() => onTabChange('updates')}>Details <ChevronRight size={14} /></button>
       </div>
@@ -1478,7 +2078,15 @@ function ClusterDetail({
                     <button className="inventory-row inventory-row-button" key={volume.id} onClick={() => onOpenDetail(volume.name, JSON.stringify(volume, null, 2))}>
                       <span><strong>{volume.name}</strong><small>{volume.path || 'Path unavailable'}</small></span>
                       <StatusBadge status={freshHealthStatus(cluster.insights_event_timestamps?.['3002'], volume.health_status, collectionIntervalMinutes)} />
-                      <span><StorageMeter percent={volume.used_percent} usedBytes={volume.used_bytes} totalBytes={volume.total_bytes} /></span>
+                      <span>
+                        <StorageMeter
+                          percent={volume.used_percent}
+                          usedBytes={volume.used_bytes}
+                          totalBytes={volume.total_bytes}
+                          warningThreshold={storageThresholds.storage_warning_percent}
+                          criticalThreshold={storageThresholds.storage_critical_percent}
+                        />
+                      </span>
                       <span>{volume.iops === null ? '—' : formatOptional(volume.iops)}</span>
                       <span>{volume.throughput_bytes_per_second === null ? '—' : `${formatNumber(volume.throughput_bytes_per_second)} B/s`}</span>
                       <span>{volume.average_latency_seconds === null ? '—' : `${formatNumber(volume.average_latency_seconds * 1000)} ms`}</span>
@@ -1489,10 +2097,82 @@ function ClusterDetail({
             )}
             <DataFreshness source="Azure Local Insights · event 3002" timestamp={cluster.insights_event_timestamps?.['3002'] ?? null} intervalMinutes={collectionIntervalMinutes} />
           </div>
+          <TrendChart
+            result={storageHistory}
+            loading={storageLoading}
+            error={storageError}
+            intervalMinutes={collectionIntervalMinutes}
+            onRetry={onStorageRetry}
+            onPoint={onStoragePoint}
+          />
         </TabsContent>
-        <TabsContent value="events"><EventsTable timestamp={cluster.insights_reported_at ?? null} intervalMinutes={collectionIntervalMinutes} onOpenRoute={() => onOpenDetail('Events', 'Unavailable: the API does not provide complete event history.')} /></TabsContent>
+        <TabsContent value="events">
+          <EventsTable
+            result={events}
+            intervalMinutes={collectionIntervalMinutes}
+            onOpenRoute={onOpenRoute}
+            onOpenEvent={onOpenEvent}
+            onRetry={onEventsRetry}
+            selectedSeverity={eventSeverity}
+            onSeverityChange={onSeverityChange}
+            loading={eventsLoading}
+            error={eventsError}
+          />
+        </TabsContent>
         <TabsContent value="updates">
-          <Timeline items={[]} emptyReason="Status unknown: availability, installation history, and progress are not collected. This monitor does not perform updates." onSelect={(item) => onOpenDetail(item.label, item.detail)} />
+          <div className="detail-grid">
+            <DetailCard icon={<Activity size={17} />} label="Current version" value={cluster.current_version ?? '—'} note={cluster.current_version ? 'Source: Azure Local update summary.' : 'Unavailable: currentVersion was not reported by Azure.'} />
+            <DetailCard icon={<Clock3 size={17} />} label="Last successful update" value={formatDate(cluster.last_successful_update_at)} note={cluster.last_successful_update_at ? 'Source: update summary lastUpdated.' : 'Unavailable: Azure did not report lastUpdated.'} />
+            <DetailCard icon={<Clock3 size={17} />} label="Azure last checked" value={formatDate(cluster.update_last_checked_at ?? null)} note={cluster.update_last_checked_at ? 'Source: update summary lastChecked.' : 'Unavailable: Azure did not report lastChecked.'} />
+          </div>
+          {cluster.updates?.length ? (
+            <div className="detail-panel">
+              <div className="panel-title-row"><div><h2>Update packages</h2><p>Read-only state from the Azure Local updates API.</p></div></div>
+              <div className="inventory-table">
+                {cluster.updates.map((update, index) => (
+                  <button
+                    className="inventory-row inventory-row-button update-package-row"
+                    key={update.id ?? update.name ?? `${update.version ?? 'update'}-${index}`}
+                    onClick={() => onOpenDetail(update.display_name ?? update.version ?? 'Update details', JSON.stringify(update, null, 2))}
+                  >
+                    <span><strong>{update.display_name ?? update.name ?? 'Update'}</strong><small>{update.package_type ?? 'Package type unavailable'}</small></span>
+                    <span>{update.version ?? '—'}</span>
+                    <span>{update.state ?? 'Unknown'}</span>
+                    <span>{formatDate(update.installed_at)}</span>
+                  </button>
+                ))}
+              </div>
+              <DataFreshness
+                source="Azure Local Updates API"
+                timestamp={cluster.updates_collected_at ?? null}
+                intervalMinutes={updateCollectionIntervalMinutes}
+              />
+            </div>
+          ) : (
+            <EmptyState
+              title="No update packages"
+              reason={cluster.update_collection_status === 'permission_denied'
+                ? 'No rights: the collector cannot read Azure Local update resources.'
+                : cluster.update_collection_status === 'collection_failed'
+                  ? `The latest update query failed (${cluster.update_collection_error ?? 'unknown error'}).`
+                  : cluster.update_collection_status === 'unavailable'
+                    ? 'The Azure Local update summary is unavailable for this cluster.'
+                    : 'No update resources were returned by Azure.'}
+            />
+          )}
+          <div className="detail-panel">
+            <div className="panel-title-row"><div><h2>Update run history</h2><p>Run state and progress are read-only; this monitor never starts or applies updates.</p></div></div>
+            <Timeline
+              items={updateHistory}
+              emptyReason="No update runs or installed-date records were returned by Azure."
+              onSelect={(item) => onOpenDetail(item.label, item.detail)}
+            />
+            <DataFreshness
+              source="Azure Local Update Runs API"
+              timestamp={cluster.updates_collected_at ?? null}
+              intervalMinutes={updateCollectionIntervalMinutes}
+            />
+          </div>
         </TabsContent>
       </Tabs>
       <DataFreshness source="Azure Local collector" timestamp={cluster.last_collected_at} intervalMinutes={collectionIntervalMinutes} />
@@ -1511,20 +2191,26 @@ function CollectorPage({
   query,
   onRetry,
   interval,
+  settingsQuery,
+  onSettingsRetry,
+  onSaveSettings,
 }: {
   query: QueryState<CollectorStatus>
   onRetry: () => void
   interval: number
+  settingsQuery: QueryState<MonitoringSettings>
+  onSettingsRetry: () => void
+  onSaveSettings: (settings: StorageThresholds) => Promise<MonitoringSettings>
 }) {
-  if (query.isError) return <ErrorState error={query.error} onRetry={onRetry} />
   return (
     <section className="page-section">
       <div className="page-heading"><div><div className="eyebrow">ADMINISTRATION</div><h1>Collector status</h1><p className="page-subtitle">Status from the protected collector API.</p></div><button className="button button-secondary" onClick={onRetry}>{t('retry')}</button></div>
-      {query.isLoading ? <DetailSkeleton /> : query.data ? (
+      {query.isError ? <ErrorState error={query.error} onRetry={onRetry} /> : query.isLoading ? <DetailSkeleton /> : query.data ? (
         <div className="detail-grid">
           <DetailCard icon={<Clock3 size={17} />} label="Last successful collection" value={formatDate(query.data.last_successful_collection)} note="Source: /api/admin/collector." />
           <DetailCard icon={<Activity size={17} />} label="Summary generated" value={formatDate(query.data.generated_at)} note="Latest collector summary." />
           <DetailCard icon={<Settings size={17} />} label="Interval" value={`${formatNumber(interval)} min`} note="Stale after twice this interval." />
+          <DetailCard icon={<Clock3 size={17} />} label="Update API interval" value={`${formatNumber(query.data.update_collection_interval_hours)} h`} note="Read-only update checks; Azure's lastChecked time is shown separately." />
           <DetailCard icon={<Boxes size={17} />} label="Configured subscriptions" value={formatNumber(query.data.configured_subscriptions)} note="Number of configured scopes." />
           <div className="detail-panel wide-panel">
             <h2>Collection errors</h2>
@@ -1534,10 +2220,124 @@ function CollectorPage({
               </button>
             )) : <EmptyState title="No reported errors" reason="The collector summary contains no errors." />}
           </div>
+          <div className="detail-panel wide-panel">
+            <h2>Update collection errors</h2>
+            {query.data.update_collection_failures.length ? query.data.update_collection_failures.map((failure) => (
+              <button className="failure-row" key={failure.cluster_id} onClick={() => navigator.clipboard.writeText(failure.cluster_id)}>
+                <strong>{failure.cluster_id}</strong><span>{failure.error}</span>
+              </button>
+            )) : <EmptyState title="No update collection errors" reason="No update API collection failures are reported." />}
+          </div>
         </div>
       ) : <EmptyState title={t('statusUnknown')} reason="Collector status has not been collected yet." />}
       <DataFreshness source="/api/admin/collector" timestamp={query.data?.last_successful_collection ?? null} intervalMinutes={interval} />
+      <MonitoringSettingsForm
+        query={settingsQuery}
+        onRetry={onSettingsRetry}
+        onSave={onSaveSettings}
+      />
     </section>
+  )
+}
+
+export function MonitoringSettingsForm({
+  query,
+  onRetry,
+  onSave,
+}: {
+  query: QueryState<MonitoringSettings>
+  onRetry: () => void
+  onSave: (settings: StorageThresholds) => Promise<MonitoringSettings>
+}) {
+  return (
+    <div className="detail-panel monitoring-settings-panel">
+      <div className="panel-title-row">
+        <div><h2>Storage warning thresholds</h2><p>Thresholds from the monitoring settings API; updates are audited.</p></div>
+      </div>
+      {query.isError ? <ErrorState error={query.error} onRetry={onRetry} /> : query.isLoading ? (
+        <div className="chart-empty"><span className="loading-line" /> Loading monitoring settings…</div>
+      ) : query.data ? (
+        <MonitoringSettingsEditor
+          key={query.data.updated_at ?? 'default-settings'}
+          settings={query.data}
+          onSave={onSave}
+        />
+      ) : <EmptyState title={t('statusUnknown')} reason="Monitoring settings are unavailable." action="Retry" onAction={onRetry} />}
+    </div>
+  )
+}
+
+function MonitoringSettingsEditor({
+  settings,
+  onSave,
+}: {
+  settings: MonitoringSettings
+  onSave: (settings: StorageThresholds) => Promise<MonitoringSettings>
+}) {
+  const [warningThreshold, setWarningThreshold] = useState(String(settings.storage_warning_percent))
+  const [criticalThreshold, setCriticalThreshold] = useState(String(settings.storage_critical_percent))
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState<unknown>(null)
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const warning = Number(warningThreshold)
+    const critical = Number(criticalThreshold)
+    if (!Number.isInteger(warning) || !Number.isInteger(critical) || warning >= critical) {
+      setSaveError(new Error('Critical threshold must be greater than the warning threshold.'))
+      return
+    }
+
+    setSaving(true)
+    setSaveError(null)
+    try {
+      await onSave({
+        storage_warning_percent: warning,
+        storage_critical_percent: critical,
+      })
+    } catch (error) {
+      setSaveError(error)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <form className="monitoring-settings-form" onSubmit={(event) => void submit(event)}>
+      <label>
+        Warning at (%)
+        <input
+          aria-label="Storage warning threshold percent"
+          type="number"
+          min={1}
+          max={98}
+          step={1}
+          required
+          value={warningThreshold}
+          onChange={(event) => setWarningThreshold(event.target.value)}
+        />
+      </label>
+      <label>
+        Critical at (%)
+        <input
+          aria-label="Storage critical threshold percent"
+          type="number"
+          min={2}
+          max={99}
+          step={1}
+          required
+          value={criticalThreshold}
+          onChange={(event) => setCriticalThreshold(event.target.value)}
+        />
+      </label>
+      <button className="button button-primary" type="submit" disabled={saving}>
+        {saving ? 'Saving…' : 'Save thresholds'}
+      </button>
+      {saveError ? <div className="settings-error" role="alert">{errorReason(saveError)}</div> : null}
+      <p className="settings-source">
+        Source: /api/admin/monitoring-settings · Last changed: {settings.updated_at ? formatDate(settings.updated_at) : 'default values'}
+      </p>
+    </form>
   )
 }
 
@@ -1596,16 +2396,54 @@ function UnavailablePage({
   path,
   onOpenRoute,
   data,
+  events,
+  eventsLoading,
+  eventsError,
+  eventsUnavailable,
+  eventSeverity,
+  storageHistory,
+  storageLoading,
+  storageError,
+  storageUnavailable,
+  onEventsRetry,
+  onOpenEvent,
+  onSeverityChange,
+  onStorageRetry,
+  onStoragePoint,
 }: {
   path: string
   onOpenRoute: (path: string) => void
   data: DashboardData
+  events?: EventsResponse
+  eventsLoading: boolean
+  eventsError: unknown
+  eventsUnavailable: boolean
+  eventSeverity: string
+  storageHistory?: StorageHistory
+  storageLoading: boolean
+  storageError: unknown
+  storageUnavailable: boolean
+  onEventsRetry: () => void
+  onOpenEvent: (event: MonitoringEvent) => void
+  onSeverityChange: (severity: string) => void
+  onStorageRetry: () => void
+  onStoragePoint: (timestamp: string) => void
 }) {
   if (path === '/events') {
     return (
       <>
         <div className="page-heading"><div><div className="eyebrow">MONITORING</div><h1>Errors & warnings</h1><p className="page-subtitle">Event history for the selected time range.</p></div></div>
-        <EventsTable timestamp={data.last_successful_collection} intervalMinutes={data.collection_interval_minutes} onOpenRoute={onOpenRoute} />
+        <EventsTable
+          result={events}
+          intervalMinutes={data.collection_interval_minutes}
+          onOpenRoute={onOpenRoute}
+          onOpenEvent={onOpenEvent}
+          onRetry={onEventsRetry}
+          selectedSeverity={eventSeverity}
+          onSeverityChange={onSeverityChange}
+          loading={eventsLoading}
+          error={eventsUnavailable ? eventsError : undefined}
+        />
       </>
     )
   }
@@ -1632,21 +2470,120 @@ function UnavailablePage({
           <DetailCard icon={<Boxes size={17} />} label="Total" value={formatOptionalBytes(data.total_storage_bytes)} note="Sum of available cluster values." />
           <DetailCard icon={<Activity size={17} />} label="Usage percentage" value={data.storage_used_percent === null ? '—' : `${formatNumber(data.storage_used_percent)}%`} note={data.storage_used_percent === null ? 'Unavailable: capacity metric is missing.' : 'Calculated by the API from current capacity.'} />
         </div>
-        <EmptyState title="Storage history unavailable" reason="The current API does not provide historical cluster storage data. Volume snapshots are available on the cluster detail page." action="View clusters" onAction={() => onOpenRoute('/clusters')} />
-        <DataFreshness source="Azure Local Insights · event 3002" timestamp={data.last_successful_collection} intervalMinutes={data.collection_interval_minutes} />
+        <TrendChart
+          result={storageHistory}
+          loading={storageLoading}
+          error={storageUnavailable ? storageError : undefined}
+          intervalMinutes={data.collection_interval_minutes}
+          onRetry={onStorageRetry}
+          onPoint={onStoragePoint}
+        />
+        {storageHistory?.clusters.length ? (
+          <div className="detail-panel inventory-table">
+            <div className="panel-title-row"><div><h2>Authorized cluster storage</h2><p>Select a cluster for volume-level details.</p></div></div>
+            {storageHistory.clusters.map((cluster) => (
+              <button
+                className="inventory-row inventory-row-button"
+                key={cluster.cluster_id}
+                onClick={() => onOpenRoute(`/clusters/${encodeURIComponent(cluster.cluster_id)}?tab=storage`)}
+              >
+                <strong>{cluster.cluster_name}</strong>
+                <span>{formatNumber(cluster.points.length)} historical measurements</span>
+                <ChevronRight size={14} />
+              </button>
+            ))}
+          </div>
+        ) : null}
       </section>
     )
   }
   if (path === '/updates') {
     return (
-      <section className="page-section">
-        <div className="page-heading"><div><div className="eyebrow">LIFECYCLE</div><h1>Updates</h1><p className="page-subtitle">Update availability and history.</p></div></div>
-        <EmptyState title="Status unknown" reason="Update availability, installation status, and update history are not collected by the current API." action="View clusters" onAction={() => onOpenRoute('/clusters')} />
-        <DataFreshness source="Update data unavailable" timestamp={null} intervalMinutes={data.collection_interval_minutes} />
-      </section>
+      <UpdatesOverview
+        clusters={data.clusters}
+        intervalMinutes={data.update_collection_interval_hours * 60}
+        onOpenRoute={onOpenRoute}
+      />
     )
   }
   return <EmptyState title="Page not found" reason="This route does not exist." action="Go to overview" onAction={() => onOpenRoute('/')} />
+}
+
+export function UpdatesOverview({
+  clusters,
+  intervalMinutes,
+  onOpenRoute,
+}: {
+  clusters: Cluster[]
+  intervalMinutes: number
+  onOpenRoute: (path: string) => void
+}) {
+  return (
+    <section className="page-section">
+      <div className="page-heading">
+        <div><div className="eyebrow">LIFECYCLE</div><h1>Updates</h1><p className="page-subtitle">Read-only availability and installation state from the Azure Local updates API.</p></div>
+      </div>
+      {clusters.length === 0 ? (
+        <EmptyState title="No accessible clusters" reason="No cluster update data is available for this account." action="View clusters" onAction={() => onOpenRoute('/clusters')} />
+      ) : (
+        <div className="update-cluster-list">
+          {clusters.map((cluster) => {
+            const detailsPath = `/clusters/${encodeURIComponent(cluster.id)}?tab=updates`
+            const unavailableReason = cluster.update_collection_status === 'permission_denied'
+              ? 'No rights: the collector cannot read Azure Local update resources.'
+              : cluster.update_collection_status === 'collection_failed'
+                ? `The latest update query failed (${cluster.update_collection_error ?? 'unknown error'}); the previous snapshot, if any, remains visible.`
+                : cluster.update_collection_status === 'unavailable'
+                  ? 'The update summary is unavailable for this cluster.'
+                  : cluster.update_collection_status === 'available' && cluster.update_status === 'unavailable'
+                    ? `Azure returned an unknown update state (${cluster.update_summary_state ?? 'not reported'}).`
+                    : 'Update information has not been collected yet.'
+            return (
+              <article className="detail-panel update-cluster-card" key={cluster.id}>
+                <div className="panel-title-row">
+                  <div><h2>{cluster.name}</h2><p>{cluster.resource_group ?? 'Resource group unavailable'} · {cluster.subscription_id ?? 'Subscription unavailable'}</p></div>
+                  <UpdateBadge
+                    status={cluster.update_status}
+                    currentVersion={cluster.current_version}
+                    availableVersion={cluster.available_version}
+                    collectionStatus={cluster.update_collection_status}
+                    collectionError={cluster.update_collection_error}
+                    onClick={() => onOpenRoute(detailsPath)}
+                  />
+                </div>
+                <div className="update-summary-grid">
+                  <DetailCard icon={<Activity size={17} />} label="Current version" value={cluster.current_version ?? '—'} note={cluster.current_version ? 'Azure Local update summary.' : 'Unavailable: currentVersion was not reported by Azure.'} />
+                  <DetailCard
+                    icon={<PackageCheck size={17} />}
+                    label="Available version"
+                    value={cluster.available_version ?? '—'}
+                    note={cluster.update_status === 'available'
+                      ? 'Unavailable when Azure does not identify one unique candidate version.'
+                      : cluster.update_status === 'up_to_date'
+                        ? 'Azure reports that updates have been applied successfully.'
+                        : 'Unavailable: update state is unknown or inaccessible.'}
+                  />
+                  <DetailCard icon={<Clock3 size={17} />} label="Last successful update" value={formatDate(cluster.last_successful_update_at)} note={cluster.last_successful_update_at ? 'Source: update summary lastUpdated.' : 'Unavailable: Azure did not report lastUpdated.'} />
+                  <DetailCard icon={<Clock3 size={17} />} label="Azure last checked" value={formatDate(cluster.update_last_checked_at ?? null)} note={cluster.update_last_checked_at ? 'Source: update summary lastChecked.' : 'Unavailable: Azure did not report lastChecked.'} />
+                </div>
+                {cluster.update_status === 'unavailable' || cluster.update_collection_status === 'permission_denied' || cluster.update_collection_status === 'collection_failed' ? (
+                  <p className="update-reason">{unavailableReason}</p>
+                ) : null}
+                <DataFreshness
+                  source="Azure Local Updates API"
+                  timestamp={cluster.updates_collected_at ?? null}
+                  intervalMinutes={intervalMinutes}
+                />
+                <button className="text-button update-details-link" onClick={() => onOpenRoute(detailsPath)}>
+                  View update packages and run history <ChevronRight size={14} />
+                </button>
+              </article>
+            )
+          })}
+        </div>
+      )}
+    </section>
+  )
 }
 
 function DetailSkeleton() {
@@ -1674,11 +2611,11 @@ function DetailCard({
 }
 
 export function StatusPill({ status }: { status: string }) {
-  const normalized = ['healthy', 'warning', 'critical'].includes(status.toLowerCase())
+  const normalized = ['healthy', 'warning', 'critical', 'error'].includes(status.toLowerCase())
     ? status.toLowerCase()
     : 'unknown'
-  const Icon = normalized === 'healthy' ? CheckCircle2 : normalized === 'warning' || normalized === 'critical' ? TriangleAlert : CircleHelp
-  const label = normalized === 'healthy' ? 'Healthy' : normalized === 'warning' ? 'Warning' : normalized === 'critical' ? 'Critical' : 'Unknown'
+  const Icon = normalized === 'healthy' ? CheckCircle2 : ['warning', 'critical', 'error'].includes(normalized) ? TriangleAlert : CircleHelp
+  const label = normalized === 'healthy' ? 'Healthy' : normalized === 'warning' ? 'Warning' : normalized === 'critical' ? 'Critical' : normalized === 'error' ? 'Error' : 'Unknown'
   return <span className={`health-badge health-${normalized}`}><Icon size={13} /> {label}</span>
 }
 
@@ -1878,6 +2815,25 @@ function dateInputValue(date: Date) {
   const month = String(date.getMonth() + 1).padStart(2, '0')
   const day = String(date.getDate()).padStart(2, '0')
   return `${year}-${month}-${day}`
+}
+
+function storageDateRoute(timestamp: string, basePath = '/storage') {
+  const parsed = new Date(timestamp)
+  if (!Number.isFinite(parsed.getTime())) return basePath
+  const date = dateInputValue(parsed)
+  const separator = basePath.includes('?') ? '&' : '?'
+  return `${basePath}${separator}range=custom&start=${date}&end=${date}`
+}
+
+function formatChartTime(timestamp: string) {
+  const parsed = new Date(timestamp)
+  if (!Number.isFinite(parsed.getTime())) return '—'
+  return new Intl.DateTimeFormat('en-GB', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(parsed)
 }
 
 function csvCell(value: string) {

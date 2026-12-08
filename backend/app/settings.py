@@ -93,6 +93,7 @@ class Settings:
     summary_container: str
     subscriptions: tuple[str, ...]
     collector_interval_minutes: int
+    update_collection_interval_hours: int
     retention_days: int
     log_analytics_workspaces: tuple[LogAnalyticsWorkspace, ...]
     static_dir: str
@@ -101,9 +102,12 @@ class Settings:
     def from_env(cls) -> Settings:
         raw_subscriptions = os.getenv("AZURE_SUBSCRIPTIONS", "")
         interval = int(os.getenv("COLLECTION_INTERVAL_MINUTES", "5"))
+        update_interval = int(os.getenv("UPDATE_COLLECTION_INTERVAL_HOURS", "6"))
         retention = int(os.getenv("RETENTION_DAYS", "365"))
         if not 1 <= interval <= 60:
             raise ValueError("COLLECTION_INTERVAL_MINUTES must be between 1 and 60")
+        if not 1 <= update_interval <= 168:
+            raise ValueError("UPDATE_COLLECTION_INTERVAL_HOURS must be between 1 and 168")
         if not 30 <= retention <= 3650:
             raise ValueError("RETENTION_DAYS must be between 30 and 3650")
 
@@ -123,6 +127,7 @@ class Settings:
                 item.strip() for item in raw_subscriptions.split(",") if item.strip()
             ),
             collector_interval_minutes=interval,
+            update_collection_interval_hours=update_interval,
             retention_days=retention,
             log_analytics_workspaces=parse_log_analytics_workspaces(
                 os.getenv("LOG_ANALYTICS_WORKSPACES", "")

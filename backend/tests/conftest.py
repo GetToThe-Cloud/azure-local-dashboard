@@ -20,7 +20,13 @@ class FakeMonitoringStore:
     def read_summary(self) -> dict[str, Any]:
         return self.summary
 
-    def query_history(self, cluster_id: str, start: Any, end: Any) -> list[dict[str, Any]]:
+    def query_history(
+        self,
+        cluster_id: str,
+        start: Any,
+        end: Any,
+        metric_names: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
         return []
 
 
@@ -40,6 +46,7 @@ def client(tmp_path: Any) -> TestClient:
         summary_container="summaries",
         subscriptions=(),
         collector_interval_minutes=5,
+        update_collection_interval_hours=6,
         retention_days=365,
         log_analytics_workspaces=(),
         static_dir=str(tmp_path / "missing"),

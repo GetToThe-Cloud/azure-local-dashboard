@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 from azure.mgmt.resourcegraph.models import QueryRequest
@@ -8,7 +8,9 @@ from azure.mgmt.resourcegraph.models import QueryRequest
 from app.collector import (
     discover_clusters,
     preserve_previous_insights,
+    preserve_previous_updates,
     query_cluster_metrics,
+    update_collection_due,
 )
 from app.monitoring import DOCUMENTED_CLUSTER_METRICS
 
@@ -88,3 +90,33 @@ def test_metric_refresh_preserves_insights_event_freshness_metadata() -> None:
         "insights_event_timestamps"
     ]
     assert cluster_summary["nodes"] == previous_cluster["nodes"]
+
+
+def test_update_collection_interval_uses_last_attempt_including_failed_attempts() -> None:
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    previous_cluster = {
+        "update_collection_attempted_at": "2026-12-08T06:01:00Z",
+    }
+
+    assert not update_collection_due(previous_cluster, now, 6)
+    assert update_collection_due(previous_cluster, now + timedelta(minutes=1), 6)
+    assert update_collection_due({}, now, 6)
+
+
+def test_metric_refresh_preserves_update_snapshot_until_next_update_interval() -> None:
+    cluster_summary = {"update_status": "unavailable"}
+    previous_cluster = {
+        "update_status": "available",
+        "current_version": "1.0.0",
+        "available_version": "2.0.0",
+        "update_collection_attempted_at": "2026-12-08T06:00:00Z",
+        "updates": [{"name": "release-2"}],
+        "update_runs": [{"state": "Failed"}],
+    }
+
+    preserve_previous_updates(cluster_summary, previous_cluster)
+
+    assert cluster_summary["update_status"] == "available"
+    assert cluster_summary["available_version"] == "2.0.0"
+    assert cluster_summary["updates"] == previous_cluster["updates"]
+    assert cluster_summary["update_runs"] == previous_cluster["update_runs"]

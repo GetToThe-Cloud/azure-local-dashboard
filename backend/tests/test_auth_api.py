@@ -135,9 +135,43 @@ def test_dashboard_uses_api_metrics_and_marks_clusters_stale_after_two_intervals
     assert dashboard["active_errors"] == 5
     assert dashboard["active_warnings"] == 5
     assert dashboard["updates_available"] == 1
+    assert dashboard["update_collection_interval_hours"] == 6
     assert dashboard["average_uptime_seconds"] == 900
     assert dashboard["clusters"][0]["volumes"][0]["used_percent"] == 60.0
     assert dashboard["clusters"][1]["volumes"][0]["used_percent"] is None
+
+
+def test_update_aggregate_remains_unknown_when_any_accessible_cluster_is_unknown(
+    client: TestClient,
+) -> None:
+    bootstrap_admin(client)
+    monitoring_store = client.app.state.monitoring_store
+    monitoring_store.summary["clusters"] = [
+        {
+            "id": (
+                "/subscriptions/one/resourceGroups/rg/providers/"
+                "Microsoft.AzureStackHCI/clusters/current"
+            ),
+            "name": "current",
+            "update_status": "up_to_date",
+            "latest_metrics": {},
+        },
+        {
+            "id": (
+                "/subscriptions/one/resourceGroups/rg/providers/"
+                "Microsoft.AzureStackHCI/clusters/unknown"
+            ),
+            "name": "unknown",
+            "update_status": "unavailable",
+            "latest_metrics": {},
+        },
+    ]
+
+    dashboard = client.get("/api/dashboard").json()
+
+    assert dashboard["updates_available"] is None
+    assert dashboard["clusters"][0]["update_status"] == "up_to_date"
+    assert dashboard["clusters"][1]["update_status"] == "unavailable"
 
 
 def test_login_requires_csrf_and_authenticates_local_account(client: TestClient) -> None:
@@ -176,6 +210,8 @@ def test_cluster_permissions_filter_aggregates_and_detail_reads(client: TestClie
             "last_collected_at": None,
             "latest_metrics": {},
             "vm_count": 2,
+            "updates": [{"name": "visible-update"}],
+            "update_runs": [{"state": "Succeeded"}],
         },
         {
             "id": (
@@ -189,6 +225,8 @@ def test_cluster_permissions_filter_aggregates_and_detail_reads(client: TestClie
             "last_collected_at": None,
             "latest_metrics": {},
             "vm_count": None,
+            "updates": [{"name": "hidden-update"}],
+            "update_runs": [{"state": "Failed"}],
         },
     ]
     monitoring_store.summary["collection_failures"] = [
@@ -223,6 +261,8 @@ def test_cluster_permissions_filter_aggregates_and_detail_reads(client: TestClie
     dashboard = client.get("/api/dashboard")
     assert dashboard.status_code == 200
     assert [cluster["name"] for cluster in dashboard.json()["clusters"]] == ["visible"]
+    assert dashboard.json()["clusters"][0]["updates"] == [{"name": "visible-update"}]
+    assert dashboard.json()["clusters"][0]["update_runs"] == [{"state": "Succeeded"}]
     assert dashboard.json()["total_clusters"] == 1
     assert dashboard.json()["total_vms"] == 2
     assert dashboard.json()["collection_failures"] == [

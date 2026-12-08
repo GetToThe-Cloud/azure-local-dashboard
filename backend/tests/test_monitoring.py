@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from app.monitoring import (
+    build_storage_history,
     documented_metric_names,
     last_metric_values,
     latest_metric_series,
@@ -154,3 +155,70 @@ def test_blob_partition_date_is_parsed_without_scanning_other_clusters() -> None
     path = "cluster=abc/year=2026/month=12/day=08/metrics-20261208T120000Z.parquet"
     assert parquet_blob_date(path).isoformat() == "2026-12-08"
     assert parquet_blob_date("unrelated/blob.parquet") is None
+
+
+def test_storage_history_sums_exact_volume_measurements_without_interpolation() -> None:
+    timestamp = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    rows = [
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Total",
+            "value": 1000,
+            "dimensions_json": '{"Volume":"vol-1"}',
+        },
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Available",
+            "value": 400,
+            "dimensions_json": '{"Volume":"vol-1"}',
+        },
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Total",
+            "value": 2000,
+            "dimensions_json": '{"Volume":"vol-2"}',
+        },
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Available",
+            "value": 500,
+            "dimensions_json": '{"Volume":"vol-2"}',
+        },
+    ]
+
+    points = build_storage_history("/clusters/one", "one", rows)
+
+    assert points == [
+        {
+            "cluster_id": "/clusters/one",
+            "cluster_name": "one",
+            "timestamp": "2026-12-08T12:00:00Z",
+            "used_bytes": 2100,
+            "total_bytes": 3000,
+            "used_percent": 70.0,
+        }
+    ]
+
+
+def test_storage_history_marks_unpaired_dimensions_unknown() -> None:
+    timestamp = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    rows = [
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Total",
+            "value": 1000,
+            "dimensions_json": '{"Volume":"vol-1"}',
+        },
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Available",
+            "value": 400,
+            "dimensions_json": '{"Volume":"vol-2"}',
+        },
+    ]
+
+    points = build_storage_history("/clusters/one", "one", rows)
+
+    assert points[0]["used_bytes"] is None
+    assert points[0]["total_bytes"] is None
+    assert points[0]["used_percent"] is None

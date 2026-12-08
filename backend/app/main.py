@@ -5,15 +5,18 @@ import logging
 import secrets
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
+from azure.core.exceptions import AzureError as AzureSdkError
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.monitoring import BlobMonitoringStore, HistoryUnavailable
+from app.events import EventQueryError, normalize_event, query_health_events
+from app.monitoring import BlobMonitoringStore, HistoryUnavailable, build_storage_history
 from app.repository import (
     StateRepository,
     create_repository,
@@ -39,6 +42,7 @@ from app.settings import Settings
 
 logger = logging.getLogger(__name__)
 ROLES = {"Platform Admin", "Operations Admin", "Operator", "Viewer"}
+STORAGE_HISTORY_METRICS = ("Volume Size Total", "Volume Size Available")
 MAX_LOGIN_ATTEMPTS_PER_MINUTE = 10
 MAX_FAILED_PASSWORDS = 5
 LOCKOUT_DURATION = timedelta(minutes=15)
@@ -75,11 +79,17 @@ class ResetPasswordBody(StrictModel):
     new_password: str = Field(min_length=12, max_length=128)
 
 
+class MonitoringSettingsBody(StrictModel):
+    storage_warning_percent: int = Field(strict=True, ge=1, le=98)
+    storage_critical_percent: int = Field(strict=True, ge=2, le=99)
+
+
 def create_app(
     settings: Settings | None = None,
     repository: StateRepository | None = None,
     blob_store: BlobMonitoringStore | None = None,
     authentication_provider: AuthenticationProvider | None = None,
+    logs_query_client_factory: Callable[[], Any] | None = None,
 ) -> FastAPI:
     config = settings or Settings.from_env()
     config.validate_runtime()
@@ -100,6 +110,7 @@ def create_app(
     app.state.settings = config
     app.state.repository = state_repository
     app.state.monitoring_store = monitoring_store
+    app.state.logs_query_client_factory = logs_query_client_factory
 
     @app.middleware("http")
     async def add_correlation_id(request: Request, call_next: Any) -> Response:
@@ -378,6 +389,7 @@ def create_app(
         total_storage_bytes = sum_nullable(item.get("total_storage_bytes") for item in clusters)
         used_storage_bytes = sum_nullable(item.get("used_storage_bytes") for item in clusters)
         storage_used_percent = storage_percent(used_storage_bytes, total_storage_bytes)
+        thresholds = read_monitoring_settings(state_repository)
         known_update_states = [
             item.get("update_status")
             for item in clusters
@@ -399,6 +411,7 @@ def create_app(
             "generated_at": summary.get("generated_at"),
             "last_successful_collection": summary.get("last_successful_collection"),
             "collection_interval_minutes": config.collector_interval_minutes,
+            "update_collection_interval_hours": config.update_collection_interval_hours,
             "collection_failures": [
                 failure
                 for failure in summary.get("collection_failures", [])
@@ -417,11 +430,15 @@ def create_app(
             "total_storage_bytes": total_storage_bytes,
             "used_storage_bytes": used_storage_bytes,
             "storage_used_percent": storage_used_percent,
+            "storage_thresholds": {
+                "storage_warning_percent": thresholds["storage_warning_percent"],
+                "storage_critical_percent": thresholds["storage_critical_percent"],
+            },
             "active_errors": sum_nullable(item.get("active_errors") for item in clusters),
             "active_warnings": sum_nullable(item.get("active_warnings") for item in clusters),
             "updates_available": (
                 sum(state == "available" for state in known_update_states)
-                if known_update_states
+                if clusters and len(known_update_states) == len(clusters)
                 else None
             ),
             "average_uptime_seconds": sum(uptimes) / len(uptimes) if uptimes else None,
@@ -463,6 +480,338 @@ def create_app(
             "start": start.astimezone(UTC),
             "end": end.astimezone(UTC),
             "records": records,
+        }
+
+    @app.get("/api/events")
+    def event_history(
+        request: Request,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        cluster_id: str | None = Query(default=None, min_length=1),
+        severity: str = "all",
+        limit: int = Query(default=250, ge=1, le=500),
+    ) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_usable_account(user)
+
+        if severity not in {"all", "critical", "error", "warning"}:
+            raise HTTPException(status_code=422, detail="Invalid event severity")
+        if start is None and end is None:
+            end = utc_now()
+            start = end - timedelta(hours=24)
+        elif start is None or end is None:
+            raise HTTPException(status_code=422, detail="Both start and end are required")
+        if start.tzinfo is None or end.tzinfo is None or start >= end:
+            raise HTTPException(
+                status_code=422,
+                detail="A valid timezone-aware event date range is required",
+            )
+        if end - start > timedelta(days=365):
+            raise HTTPException(
+                status_code=422,
+                detail="Event queries are limited to 365 days",
+            )
+
+        summary = monitoring_store.read_summary()
+        clusters = [
+            item
+            for item in summary.get("clusters", [])
+            if can_access_cluster(user, item.get("id", ""))
+        ]
+        if cluster_id:
+            clusters = [
+                item
+                for item in clusters
+                if str(item.get("id", "")).casefold() == cluster_id.casefold()
+            ]
+            if not clusters:
+                raise HTTPException(status_code=404, detail="Cluster not found")
+        if not clusters:
+            return {
+                "status": "no_clusters",
+                "source": "Log Analytics Event table",
+                "queried_at": None,
+                "start": start.astimezone(UTC),
+                "end": end.astimezone(UTC),
+                "events": [],
+                "warnings": [],
+                "reason": "No accessible clusters are available",
+            }
+        if not config.log_analytics_workspaces:
+            return {
+                "status": "unconfigured",
+                "source": "Log Analytics Event table",
+                "queried_at": None,
+                "start": start.astimezone(UTC),
+                "end": end.astimezone(UTC),
+                "events": [],
+                "warnings": [],
+                "reason": "No Log Analytics workspaces are configured",
+            }
+
+        visible_ids = [str(item["id"]) for item in clusters]
+        cluster_names = {
+            str(item["id"]).casefold(): str(item.get("name") or item["id"])
+            for item in clusters
+        }
+        selected_levels = {
+            "critical": ["Critical"],
+            "error": ["Error"],
+            "warning": ["Warning"],
+        }.get(severity)
+        factory = app.state.logs_query_client_factory
+        credential = None
+        if factory is None:
+            from azure.identity import DefaultAzureCredential
+            from azure.monitor.query import LogsQueryClient
+
+            credential = DefaultAzureCredential(exclude_interactive_browser_credential=True)
+            logs_client = LogsQueryClient(credential)
+        else:
+            logs_client = factory()
+
+        rows: list[dict[str, Any]] = []
+        query_failures: list[str] = []
+        successful_workspaces = 0
+        try:
+            for workspace in config.log_analytics_workspaces:
+                try:
+                    rows.extend(
+                        query_health_events(
+                            logs_client,
+                            workspace.workspace_id,
+                            visible_ids,
+                            start,
+                            end,
+                            limit,
+                            selected_levels,
+                        )
+                    )
+                    successful_workspaces += 1
+                except (EventQueryError, AzureSdkError) as error:
+                    logger.warning(
+                        "Log Analytics event query failed for configured workspace",
+                        extra={"workspace_id": workspace.workspace_id, "error": str(error)},
+                    )
+                    query_failures.append("A configured workspace query failed")
+        finally:
+            logs_client.close()
+            if credential is not None:
+                credential.close()
+
+        if successful_workspaces == 0:
+            raise HTTPException(
+                status_code=502,
+                detail="Event history could not be queried from configured workspaces",
+            )
+
+        events_by_id: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            normalized = normalize_event(
+                row,
+                cluster_names.get(str(row.get("_ResourceId", "")).casefold()),
+            )
+            if normalized is None:
+                continue
+            existing = events_by_id.get(normalized["id"])
+            if existing is None:
+                events_by_id[normalized["id"]] = normalized
+                continue
+            existing["first_seen"] = min(existing["first_seen"], normalized["first_seen"])
+            existing["last_seen"] = max(existing["last_seen"], normalized["last_seen"])
+            existing["timestamp"] = existing["last_seen"]
+            existing["occurrence_count"] = max(
+                existing["occurrence_count"],
+                normalized["occurrence_count"],
+            )
+
+        events = sorted(
+            events_by_id.values(),
+            key=lambda item: item["last_seen"],
+            reverse=True,
+        )[:limit]
+        return {
+            "status": "partial" if query_failures else ("available" if events else "empty"),
+            "source": "Log Analytics Event table",
+            "queried_at": utc_now(),
+            "start": start.astimezone(UTC),
+            "end": end.astimezone(UTC),
+            "events": events,
+            "warnings": sorted(set(query_failures)),
+            "reason": (
+                "No matching events were found in configured workspaces; results follow "
+                "workspace retention and ingestion delay"
+                if not events
+                else None
+            ),
+        }
+
+    @app.get("/api/storage/history")
+    def storage_history(
+        request: Request,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        cluster_id: str | None = Query(default=None, min_length=1),
+    ) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_usable_account(user)
+        if start is None and end is None:
+            end = utc_now()
+            start = end - timedelta(hours=24)
+        elif start is None or end is None:
+            raise HTTPException(status_code=422, detail="Both start and end are required")
+        if start.tzinfo is None or end.tzinfo is None or start >= end:
+            raise HTTPException(
+                status_code=422,
+                detail="A valid timezone-aware storage date range is required",
+            )
+        if end - start > timedelta(days=365):
+            raise HTTPException(
+                status_code=422,
+                detail="Storage history requests are limited to 365 days",
+            )
+
+        summary = monitoring_store.read_summary()
+        clusters = [
+            item
+            for item in summary.get("clusters", [])
+            if can_access_cluster(user, item.get("id", ""))
+        ]
+        if cluster_id:
+            clusters = [
+                item
+                for item in clusters
+                if str(item.get("id", "")).casefold() == cluster_id.casefold()
+            ]
+            if not clusters:
+                raise HTTPException(status_code=404, detail="Cluster not found")
+        if not clusters:
+            return {
+                "status": "no_clusters",
+                "source": "Azure Monitor Metrics",
+                "queried_at": None,
+                "start": start.astimezone(UTC),
+                "end": end.astimezone(UTC),
+                "expected_clusters": 0,
+                "clusters": [],
+                "points": [],
+                "warnings": [],
+                "reason": "No accessible clusters are available",
+            }
+
+        cluster_series = []
+        query_failures = []
+        for cluster in clusters:
+            selected_cluster_id = str(cluster["id"])
+            try:
+                rows = monitoring_store.query_history(
+                    selected_cluster_id,
+                    start,
+                    end,
+                    metric_names=STORAGE_HISTORY_METRICS,
+                )
+            except HistoryUnavailable as error:
+                raise HTTPException(status_code=503, detail=str(error)) from error
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            except AzureSdkError as error:
+                logger.warning(
+                    "Storage history query failed for an authorized cluster",
+                    extra={"cluster_id": selected_cluster_id, "error": str(error)},
+                )
+                query_failures.append(selected_cluster_id)
+                rows = []
+            cluster_series.append(
+                {
+                    "cluster_id": selected_cluster_id,
+                    "cluster_name": str(cluster.get("name") or selected_cluster_id),
+                    "points": build_storage_history(
+                        selected_cluster_id,
+                        str(cluster.get("name") or selected_cluster_id),
+                        rows,
+                    ),
+                }
+            )
+        if query_failures and len(query_failures) == len(clusters):
+            raise HTTPException(
+                status_code=502,
+                detail="Storage history could not be queried for any accessible cluster",
+            )
+
+        points_by_timestamp: dict[str, dict[str, dict[str, Any]]] = {}
+        for series in cluster_series:
+            for point in series["points"]:
+                points_by_timestamp.setdefault(point["timestamp"], {})[
+                    series["cluster_id"]
+                ] = point
+
+        fleet_points = []
+        for timestamp, cluster_points in sorted(points_by_timestamp.items()):
+            known_points = [
+                cluster_points.get(str(cluster["id"]))
+                for cluster in clusters
+            ]
+            complete = len(cluster_points) == len(clusters) and all(
+                point is not None
+                and point["used_bytes"] is not None
+                and point["total_bytes"] is not None
+                for point in known_points
+            )
+            used_bytes = (
+                sum(point["used_bytes"] for point in known_points if point is not None)
+                if complete
+                else None
+            )
+            total_bytes = (
+                sum(point["total_bytes"] for point in known_points if point is not None)
+                if complete
+                else None
+            )
+            fleet_points.append(
+                {
+                    "timestamp": timestamp,
+                    "used_bytes": used_bytes,
+                    "total_bytes": total_bytes,
+                    "used_percent": (
+                        round(used_bytes / total_bytes * 100, 1)
+                        if complete and total_bytes and used_bytes is not None
+                        else None
+                    ),
+                    "available_clusters": sum(point is not None for point in known_points),
+                    "expected_clusters": len(clusters),
+                }
+            )
+
+        has_values = any(point["used_bytes"] is not None for point in fleet_points)
+        has_incomplete_points = any(
+            point["available_clusters"] > 0
+            and point["available_clusters"] < point["expected_clusters"]
+            for point in fleet_points
+        )
+        warnings = []
+        if query_failures:
+            warnings.append("Storage data could not be queried for one or more accessible clusters")
+        if has_incomplete_points:
+            warnings.append("Measurements are missing or not time-aligned across clusters")
+        return {
+            "status": (
+                "partial"
+                if query_failures or has_incomplete_points
+                else "available" if has_values else "empty"
+            ),
+            "source": "Azure Monitor Metrics · Volume Size Total/Available",
+            "queried_at": utc_now(),
+            "start": start.astimezone(UTC),
+            "end": end.astimezone(UTC),
+            "expected_clusters": len(clusters),
+            "clusters": cluster_series,
+            "points": fleet_points,
+            "warnings": warnings,
+            "reason": (
+                "No aligned storage measurements were found in this time range"
+                if not has_values
+                else None
+            ),
         }
 
     @app.get("/api/admin/users")
@@ -609,13 +958,75 @@ def create_app(
         return {
             "generated_at": summary.get("generated_at"),
             "last_successful_collection": summary.get("last_successful_collection"),
+            "update_collection_interval_hours": config.update_collection_interval_hours,
             "collection_failures": [
                 failure
                 for failure in summary.get("collection_failures", [])
                 if can_access_cluster(user, failure.get("cluster_id", ""))
             ],
+            "update_collection_failures": [
+                failure
+                for failure in summary.get("update_collection_failures", [])
+                if can_access_cluster(user, failure.get("cluster_id", ""))
+            ],
             "configured_subscriptions": len(config.subscriptions),
         }
+
+    @app.get("/api/admin/monitoring-settings")
+    def get_monitoring_settings(request: Request) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_role(user, "Operations Admin")
+        return read_monitoring_settings(state_repository)
+
+    @app.put("/api/admin/monitoring-settings")
+    def update_monitoring_settings(
+        body: MonitoringSettingsBody,
+        request: Request,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, Any]:
+        _, actor = authenticated(request, state_repository, config)
+        require_role(actor, "Operations Admin")
+        validate_csrf(request, csrf_header, config)
+        if body.storage_critical_percent <= body.storage_warning_percent:
+            raise HTTPException(
+                status_code=422,
+                detail="Critical storage threshold must be greater than the warning threshold",
+            )
+
+        updated = {
+            **body.model_dump(),
+            "updated_at": isoformat(utc_now()),
+            "updated_by": actor["id"],
+        }
+        saved = False
+        for _attempt in range(5):
+            stored = state_repository.get("monitoring:settings")
+            if stored is None:
+                saved = state_repository.create("monitoring:settings", updated)
+            else:
+                _, version = stored
+                saved = state_repository.compare_and_swap(
+                    "monitoring:settings",
+                    updated,
+                    version,
+                )
+            if saved:
+                break
+        if not saved:
+            raise HTTPException(
+                status_code=409,
+                detail="Monitoring settings changed concurrently. Retry the request.",
+            )
+
+        append_audit(
+            state_repository,
+            request,
+            "admin.monitoring_settings_updated",
+            "monitoring:settings",
+            config,
+            actor_id=actor["id"],
+        )
+        return updated
 
     static_directory = Path(config.static_dir)
     if static_directory.is_dir():
@@ -792,6 +1203,36 @@ def public_user(user: dict[str, Any], include_email: bool = False) -> dict[str, 
 def validate_role(role: str) -> None:
     if role not in ROLES:
         raise HTTPException(status_code=422, detail="Invalid application role")
+
+
+def read_monitoring_settings(repository: StateRepository) -> dict[str, Any]:
+    stored = repository.get("monitoring:settings")
+    if stored is None:
+        return {
+            "storage_warning_percent": 75,
+            "storage_critical_percent": 85,
+            "updated_at": None,
+            "updated_by": None,
+        }
+
+    settings, _ = stored
+    warning = settings.get("storage_warning_percent")
+    critical = settings.get("storage_critical_percent")
+    if (
+        not isinstance(warning, int)
+        or isinstance(warning, bool)
+        or not isinstance(critical, int)
+        or isinstance(critical, bool)
+        or not 1 <= warning < critical <= 99
+    ):
+        logger.error("Stored monitoring settings are invalid")
+        raise HTTPException(status_code=500, detail="Stored monitoring settings are invalid")
+    return {
+        "storage_warning_percent": warning,
+        "storage_critical_percent": critical,
+        "updated_at": settings.get("updated_at"),
+        "updated_by": settings.get("updated_by"),
+    }
 
 
 def require_role(user: dict[str, Any], role: str) -> None:

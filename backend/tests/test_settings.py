@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.settings import parse_log_analytics_workspaces
+from app.settings import Settings, parse_log_analytics_workspaces
 
 
 def test_log_analytics_workspace_configuration_is_parsed_and_normalized() -> None:
@@ -62,3 +62,14 @@ def test_duplicate_log_analytics_workspace_ids_are_rejected() -> None:
     )
     with pytest.raises(ValueError, match="duplicate"):
         parse_log_analytics_workspaces(raw)
+
+
+def test_update_collection_interval_is_configurable_and_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("UPDATE_COLLECTION_INTERVAL_HOURS", "12")
+    assert Settings.from_env().update_collection_interval_hours == 12
+
+    monkeypatch.setenv("UPDATE_COLLECTION_INTERVAL_HOURS", "0")
+    with pytest.raises(ValueError, match="between 1 and 168"):
+        Settings.from_env()
