@@ -190,9 +190,9 @@ class AzureTableRepository:
         return True
 
     def compare_and_swap(self, key: str, value: dict[str, Any], version: str | int) -> bool:
+        from azure.core import MatchConditions
         from azure.core.exceptions import ResourceModifiedError
         from azure.data.tables import UpdateMode
-        from azure.data.tables.models import MatchConditions
 
         entity = {
             "PartitionKey": "state",

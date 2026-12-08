@@ -24,6 +24,25 @@ def test_login_rate_limit_is_windowed_and_atomic(tmp_path) -> None:
     assert not consume_login_limit(repository, "hashed-ip")
 
 
+def test_azure_table_compare_and_swap_uses_sdk_match_conditions() -> None:
+    from unittest.mock import Mock
+
+    from azure.core import MatchConditions
+    from azure.data.tables import UpdateMode
+
+    from app.repository import AzureTableRepository
+
+    repository = AzureTableRepository.__new__(AzureTableRepository)
+    repository.state = Mock()
+
+    assert repository.compare_and_swap("user:admin", {"id": "admin"}, "etag")
+    repository.state.update_entity.assert_called_once()
+    call = repository.state.update_entity.call_args.kwargs
+    assert call["etag"] == "etag"
+    assert call["match_condition"] == MatchConditions.IfNotModified
+    assert call["mode"] == UpdateMode.REPLACE
+
+
 def test_retry_update_reads_latest_entity_version(tmp_path) -> None:
     repository = SQLiteRepository(str(tmp_path / "retry.db"))
     repository.create("counter", {"value": 0})
