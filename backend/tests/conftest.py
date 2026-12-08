@@ -34,7 +34,7 @@ class FakeMonitoringStore:
 def client(tmp_path: Any) -> TestClient:
     settings = Settings(
         app_env="development",
-        app_version="0.1.0",
+        app_version="0.5.0",
         git_sha="test",
         build_timestamp="test",
         bootstrap_admin_token="test-bootstrap-token",

@@ -16,7 +16,7 @@ param environmentName string
 param applicationImage string = ''
 
 @description('Image version and commit metadata.')
-param appVersion string = '0.1.0'
+param appVersion string = '0.5.0'
 param gitSha string = 'unknown'
 param buildTimestamp string = 'unknown'
 

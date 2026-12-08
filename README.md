@@ -2,7 +2,7 @@
 
 A low-cost, read-only operations dashboard for Azure Local clusters. The repository contains a React/TypeScript dashboard, FastAPI service, Azure Resource Graph and Azure Monitor Metrics collector, Azure Table/Blob persistence, Container Apps infrastructure, and GitHub Actions workflows.
 
-> **Implementation status:** this is a working first release, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
+> **Implementation status:** this is the working 0.5.0 release, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
 
 ## What works today
 
@@ -17,6 +17,7 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - A storage-history endpoint and chart derived only from exact-time-aligned `Volume Size Total` and `Volume Size Available` Azure Monitor measurements; incomplete fleet points remain unavailable.
 - Operations Admin-configurable storage warning/critical thresholds persisted with conditional updates and recorded in the audit log.
 - Read-only Azure Local update summaries, update packages, and update-run progress/history from the supported ARM API; collection defaults to every six hours and does not trigger scans, prepare, or apply updates.
+- Live Azure Local ARM cluster status, connectivity, and last-sync metadata on dashboard and cluster detail views, separate from Insights health.
 - On-demand, read-only event history from configured Log Analytics workspaces, filtered by exact cluster grants, time range, and severity.
 - English-language, dark-default responsive dashboard with a persistent light/dark switch, URL-backed filters and time range, search, six API-backed KPIs, cluster tiles, freshness indicators, and accessible loading/empty/error states.
 - Cluster detail pages with URL-backed tabs, supported Azure Monitor metric history, and node, volume, and aggregate VM-state snapshots when Insights is configured.
