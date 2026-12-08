@@ -158,10 +158,13 @@ function Wait-ForDashboardVersion {
         try {
             $version = Invoke-RestMethod -Uri "$BaseUrl/api/version" -TimeoutSec 20
             $lastError = $null
-            $lastObservedVersion = "$($version.commit) / $($version.build_timestamp)"
+            $actualBuildTimestamp = ([DateTime]$version.build_timestamp).
+                ToUniversalTime().
+                ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            $lastObservedVersion = "$($version.commit) / $actualBuildTimestamp"
             if (
                 $version.commit -eq $ExpectedCommit -and
-                $version.build_timestamp -eq $ExpectedBuildTimestamp
+                $actualBuildTimestamp -eq $ExpectedBuildTimestamp
             ) {
                 return
             }
