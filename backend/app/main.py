@@ -14,6 +14,8 @@ from azure.core.exceptions import AzureError as AzureSdkError
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Scope
 
 from app.events import EventQueryError, normalize_event, query_health_events
 from app.monitoring import BlobMonitoringStore, HistoryUnavailable, build_storage_history
@@ -52,6 +54,29 @@ STORAGE_HISTORY_METRICS = ("Volume Size Total", "Volume Size Available")
 MAX_LOGIN_ATTEMPTS_PER_MINUTE = 10
 MAX_FAILED_PASSWORDS = 5
 LOCKOUT_DURATION = timedelta(minutes=15)
+
+
+class SpaStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as error:
+            normalized_path = path.lstrip("/")
+            is_static_asset = (
+                normalized_path == "assets"
+                or normalized_path.startswith("assets/")
+                or ("/" not in normalized_path and bool(Path(normalized_path).suffix))
+            )
+            if (
+                error.status_code != 404
+                or normalized_path == "api"
+                or normalized_path.startswith("api/")
+                or is_static_asset
+            ):
+                raise
+            return await super().get_response("index.html", scope)
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1124,7 +1149,7 @@ def create_app(
     if static_directory.is_dir():
         app.mount(
             "/",
-            StaticFiles(directory=static_directory, html=True),
+            SpaStaticFiles(directory=static_directory, html=True),
             name="frontend",
         )
     return app

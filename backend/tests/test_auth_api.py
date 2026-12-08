@@ -65,6 +65,30 @@ def test_api_errors_include_correlation_id(client: TestClient) -> None:
     assert len(correlation_id) == 32
 
 
+def test_spa_routes_fall_back_to_index_without_masking_missing_api_or_assets(
+    client: TestClient,
+    tmp_path: Any,
+) -> None:
+    static_directory = tmp_path / "static"
+    static_directory.mkdir()
+    (static_directory / "index.html").write_text("<main>app shell</main>", encoding="utf-8")
+    settings = replace(client.app.state.settings, static_dir=str(static_directory))
+    app = create_app(settings, client.app.state.repository, client.app.state.monitoring_store)
+
+    with TestClient(app) as static_client:
+        route_response = static_client.get("/admin/users")
+        dotted_route_response = static_client.get("/clusters/cluster.with-dots")
+        missing_api_response = static_client.get("/api/missing")
+        missing_asset_response = static_client.get("/assets/missing.js")
+
+    assert route_response.status_code == 200
+    assert route_response.text == "<main>app shell</main>"
+    assert dotted_route_response.status_code == 200
+    assert missing_api_response.status_code == 404
+    assert missing_api_response.headers["content-type"].startswith("application/json")
+    assert missing_asset_response.status_code == 404
+
+
 def test_dashboard_marks_aggregates_unknown_when_no_clusters_are_collected(
     client: TestClient,
 ) -> None:

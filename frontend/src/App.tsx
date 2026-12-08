@@ -295,6 +295,14 @@ type AdminUser = {
   cluster_permissions: string[]
 }
 
+type CreateUserInput = {
+  display_name: string
+  email: string
+  password: string
+  role: Role
+  cluster_permissions: string[]
+}
+
 type AuditRecord = {
   id: string
   timestamp: string
@@ -589,6 +597,14 @@ function App() {
     queryClient.setQueryData(['monitoring-settings'], updated)
     await queryClient.invalidateQueries({ queryKey: ['dashboard'] })
     return updated
+  }
+
+  async function handleCreateUser(input: CreateUserInput) {
+    await api<AdminUser>('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+    await queryClient.invalidateQueries({ queryKey: ['admin-users'] })
   }
 
   async function handleLogin(email: string, password: string) {
@@ -925,7 +941,12 @@ function App() {
               : <EmptyState title={t('noPermission')} reason="This page requires the Operations Admin role." />
           ) : url.pathname === '/admin/users' ? (
             isPlatformAdmin
-              ? <UsersPage query={usersQuery} onRetry={() => void usersQuery.refetch()} />
+              ? <UsersPage
+                  query={usersQuery}
+                  clusters={dashboard.clusters}
+                  onRetry={() => void usersQuery.refetch()}
+                  onCreateUser={handleCreateUser}
+                />
               : <EmptyState title={t('noPermission')} reason="This page requires the Platform Admin role." />
           ) : url.pathname === '/admin/audit' ? (
             isPlatformAdmin
@@ -2365,11 +2386,37 @@ function MonitoringSettingsEditor({
   )
 }
 
-function UsersPage({ query, onRetry }: { query: QueryState<AdminUser[]>; onRetry: () => void }) {
+export function UsersPage({
+  query,
+  clusters,
+  onRetry,
+  onCreateUser,
+}: {
+  query: QueryState<AdminUser[]>
+  clusters: Pick<Cluster, 'id' | 'name'>[]
+  onRetry: () => void
+  onCreateUser: (input: CreateUserInput) => Promise<void>
+}) {
+  const [createFormOpen, setCreateFormOpen] = useState(false)
   if (query.isError) return <ErrorState error={query.error} onRetry={onRetry} />
   return (
     <section className="page-section">
-      <div className="page-heading"><div><div className="eyebrow">ADMINISTRATION</div><h1>Users</h1><p className="page-subtitle">Accounts and cluster permissions returned by the API.</p></div><button className="button button-secondary" onClick={onRetry}>{t('retry')}</button></div>
+      <div className="page-heading">
+        <div><div className="eyebrow">ADMINISTRATION</div><h1>Users</h1><p className="page-subtitle">Manage accounts and cluster permissions.</p></div>
+        <div className="page-actions">
+          <button className="button button-secondary" onClick={onRetry}>{t('retry')}</button>
+          <button className="button button-primary" onClick={() => setCreateFormOpen((open) => !open)}>
+            {createFormOpen ? 'Close' : 'Create user'}
+          </button>
+        </div>
+      </div>
+      {createFormOpen && (
+        <CreateUserForm
+          clusters={clusters}
+          onCancel={() => setCreateFormOpen(false)}
+          onCreateUser={onCreateUser}
+        />
+      )}
       {query.isLoading ? <DetailSkeleton /> : query.data?.length ? (
         <div className="detail-panel inventory-table">
           <div className="inventory-row inventory-heading user-table-row"><span>Name / email</span><span>Role</span><span>Status</span><span>Cluster permissions</span><span>Details</span></div>
@@ -2385,6 +2432,117 @@ function UsersPage({ query, onRetry }: { query: QueryState<AdminUser[]>; onRetry
         </div>
       ) : <EmptyState title="No users found" reason="The users API returned no accounts." />}
     </section>
+  )
+}
+
+export function CreateUserForm({
+  clusters,
+  onCancel,
+  onCreateUser,
+}: {
+  clusters: Pick<Cluster, 'id' | 'name'>[]
+  onCancel: () => void
+  onCreateUser: (input: CreateUserInput) => Promise<void>
+}) {
+  const [displayName, setDisplayName] = useState('')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [role, setRole] = useState<Role>('Operator')
+  const [clusterPermissions, setClusterPermissions] = useState<string[]>([])
+  const [saving, setSaving] = useState(false)
+  const [formError, setFormError] = useState('')
+  const [success, setSuccess] = useState('')
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setSaving(true)
+    setFormError('')
+    setSuccess('')
+    try {
+      await onCreateUser({
+        display_name: displayName.trim(),
+        email: email.trim(),
+        password,
+        role,
+        cluster_permissions: role === 'Platform Admin' ? [] : clusterPermissions,
+      })
+      setDisplayName('')
+      setEmail('')
+      setPassword('')
+      setClusterPermissions([])
+      setSuccess('User created.')
+    } catch (error) {
+      setFormError(errorReason(error))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <form className="detail-panel admin-user-form" aria-label="Create user" onSubmit={(event) => void submit(event)}>
+      <div className="admin-user-fields">
+        <label>
+          Full name
+          <input aria-label="Full name" autoComplete="name" maxLength={120} required value={displayName} onChange={(event) => setDisplayName(event.target.value)} />
+        </label>
+        <label>
+          Email address
+          <input aria-label="Email address" autoComplete="email" maxLength={254} required type="email" value={email} onChange={(event) => setEmail(event.target.value)} />
+        </label>
+        <label>
+          Initial password
+          <input aria-label="Initial password" autoComplete="new-password" maxLength={128} minLength={12} required type="password" value={password} onChange={(event) => setPassword(event.target.value)} />
+        </label>
+        <label>
+          Role
+          <select
+            aria-label="Role"
+            value={role}
+            onChange={(event) => {
+              const nextRole = event.target.value
+              if (nextRole === 'Platform Admin' || nextRole === 'Operations Admin' || nextRole === 'Operator' || nextRole === 'Viewer') {
+                setRole(nextRole)
+              }
+            }}
+          >
+            <option>Platform Admin</option>
+            <option>Operations Admin</option>
+            <option>Operator</option>
+            <option>Viewer</option>
+          </select>
+        </label>
+      </div>
+      <fieldset className="admin-user-clusters">
+        <legend>Cluster access</legend>
+        {role === 'Platform Admin' ? (
+          <p>Platform Admins can access all clusters.</p>
+        ) : clusters.length ? (
+          <div className="admin-user-cluster-list">
+            {clusters.map((cluster) => (
+              <label className="admin-user-cluster" key={cluster.id}>
+                <input
+                  aria-label={`Allow access to ${cluster.name}`}
+                  type="checkbox"
+                  checked={clusterPermissions.includes(cluster.id)}
+                  onChange={(event) => setClusterPermissions((current) => event.target.checked
+                    ? [...current, cluster.id]
+                    : current.filter((id) => id !== cluster.id))}
+                />
+                <span><strong>{cluster.name}</strong><small>{cluster.id}</small></span>
+              </label>
+            ))}
+          </div>
+        ) : <p>No clusters are currently available to assign.</p>}
+      </fieldset>
+      <div className="admin-user-form-actions">
+        <button className="button button-primary" type="submit" disabled={saving}>
+          {saving ? 'Creating…' : 'Create user'}
+        </button>
+        <button className="button button-secondary" type="button" disabled={saving} onClick={onCancel}>Cancel</button>
+      </div>
+      {formError && <p className="settings-error" role="alert">{formError}</p>}
+      {success && <p className="admin-user-success" role="status">{success}</p>}
+    </form>
   )
 }
 

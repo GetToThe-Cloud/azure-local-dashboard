@@ -381,6 +381,21 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
 .failure-row:hover { color: var(--accent); }
 .failure-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user-table-row { min-width: 690px; grid-template-columns: 1.3fr .85fr .65fr .8fr .7fr; }
+.page-actions, .admin-user-form-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.admin-user-form { display: grid; gap: 14px; padding: 16px; }
+.admin-user-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.admin-user-fields label { display: grid; gap: 6px; color: var(--muted-strong); font-size: 10px; font-weight: 650; }
+.admin-user-fields input, .admin-user-fields select { width: 100%; min-height: 36px; padding-inline: 9px; color: var(--text); background: var(--bg); border: 1px solid var(--border-strong); border-radius: 7px; }
+.admin-user-clusters { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.admin-user-clusters legend { padding-inline: 4px; color: var(--muted-strong); font-size: 10px; font-weight: 650; }
+.admin-user-clusters p { margin: 0; color: var(--muted); font-size: 9px; }
+.admin-user-cluster-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; }
+.admin-user-cluster { min-width: 0; display: flex; align-items: flex-start; gap: 8px; padding: 8px; background: var(--card2); border: 1px solid var(--line); border-radius: 7px; }
+.admin-user-cluster input { margin-block-start: 2px; accent-color: var(--accent); }
+.admin-user-cluster span { min-width: 0; display: grid; gap: 3px; }
+.admin-user-cluster strong { font-size: 9px; }
+.admin-user-cluster small { overflow-wrap: anywhere; color: var(--muted); font-size: 8px; }
+.admin-user-success { margin: 0; color: var(--ok); font-size: 9px; }
 .audit-table-row { min-width: 650px; grid-template-columns: 1fr 1fr 1fr 1fr; }
 .page-section { display: grid; gap: 11px; }
 .markdown-page { max-width: 1050px; margin-inline: auto; }
@@ -479,6 +494,7 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
   .range-select select { max-width: 62px; }
   .page-content { padding: 21px 13px 30px; }
   .page-heading, .detail-heading { align-items: flex-start; flex-direction: column; }
+  .admin-user-fields { grid-template-columns: 1fr; }
   .detail-actions { justify-content: flex-start; }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
   .kpi-main { padding: 10px; }

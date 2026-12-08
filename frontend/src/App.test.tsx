@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   ChartPlaceholder,
   ClusterTile,
+  CreateUserForm,
   DataFreshness,
   DetailDrawer,
   EmptyState,
@@ -21,6 +22,34 @@ import {
 } from './App'
 
 describe('dashboard components', () => {
+  it('creates a user with only the selected cluster access', async () => {
+    const onCreateUser = vi.fn(async () => {})
+    render(
+      <CreateUserForm
+        clusters={[{ id: '/clusters/cluster-a', name: 'Cluster A' }]}
+        onCancel={() => undefined}
+        onCreateUser={onCreateUser}
+      />,
+    )
+
+    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'Operations User' } })
+    fireEvent.change(screen.getByLabelText('Email address'), { target: { value: 'operator@example.test' } })
+    fireEvent.change(screen.getByLabelText('Initial password'), { target: { value: 'Strong Password 123!' } })
+    fireEvent.click(screen.getByLabelText('Allow access to Cluster A'))
+    fireEvent.click(screen.getByRole('button', { name: 'Create user' }))
+
+    await waitFor(() => {
+      expect(onCreateUser).toHaveBeenCalledWith({
+        display_name: 'Operations User',
+        email: 'operator@example.test',
+        password: 'Strong Password 123!',
+        role: 'Operator',
+        cluster_permissions: ['/clusters/cluster-a'],
+      })
+    })
+    expect(await screen.findByRole('status')).toHaveTextContent('User created.')
+  })
+
   it('renders unknown storage as unavailable and colors known thresholds semantically', () => {
     const thresholds = { warningThreshold: 75, criticalThreshold: 85 }
     const { rerender } = render(<StorageMeter percent={null} usedBytes={null} totalBytes={null} {...thresholds} />)
