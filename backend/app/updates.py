@@ -14,6 +14,7 @@ from azure.core.rest import HttpRequest
 ARM_BASE_URL = "https://management.azure.com"
 ARM_SCOPE = "https://management.azure.com/.default"
 UPDATE_API_VERSION = "2026-10-01"
+CLUSTER_API_VERSION = "2024-01-01"
 
 AVAILABLE_UPDATE_STATES = {
     "AdditionalContentRequired",
@@ -124,6 +125,28 @@ def collect_cluster_updates(
         "update_collection_error": None,
         "updates": updates,
         "update_runs": runs,
+    }
+
+
+def collect_cluster_live_status(
+    client: ArmJsonReader,
+    cluster_id: str,
+    checked_at: str,
+) -> dict[str, Any]:
+    cluster_path = _cluster_resource_path(cluster_id)
+    resource = client.get_json(
+        f"{ARM_BASE_URL}{cluster_path}?api-version={CLUSTER_API_VERSION}"
+    )
+    properties = _properties(resource, "Azure Local cluster")
+    return {
+        "cluster_resource_status": _optional_string(
+            properties.get("status", resource.get("status"))
+        ),
+        "connectivity_status": _optional_string(properties.get("connectivityStatus")),
+        "last_sync_timestamp": _optional_string(properties.get("lastSyncTimestamp")),
+        "live_status_checked_at": checked_at,
+        "live_status_collection_status": "available",
+        "live_status_error": None,
     }
 
 

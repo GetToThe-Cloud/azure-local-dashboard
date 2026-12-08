@@ -151,6 +151,26 @@ def test_cluster_summary_does_not_infer_health_or_inventory() -> None:
     assert cluster["update_status"] == "unavailable"
 
 
+def test_cluster_summary_normalizes_azure_monitor_storage_metric_names() -> None:
+    cluster = summarize_cluster(
+        {
+            "id": (
+                "/subscriptions/sub/resourceGroups/rg/providers/"
+                "Microsoft.AzureStackHCI/clusters/c1"
+            ),
+            "name": "c1",
+        },
+        None,
+        {
+            "volume size total": {"value": 1000},
+            "volume size available": {"value": 400},
+        },
+    )
+
+    assert cluster["total_storage_bytes"] == 1000
+    assert cluster["used_storage_bytes"] == 600
+
+
 def test_blob_partition_date_is_parsed_without_scanning_other_clusters() -> None:
     path = "cluster=abc/year=2026/month=12/day=08/metrics-20261208T120000Z.parquet"
     assert parquet_blob_date(path).isoformat() == "2026-12-08"
@@ -162,13 +182,13 @@ def test_storage_history_sums_exact_volume_measurements_without_interpolation() 
     rows = [
         {
             "timestamp": timestamp,
-            "metric_name": "Volume Size Total",
+            "metric_name": "volume size total",
             "value": 1000,
             "dimensions_json": '{"Volume":"vol-1"}',
         },
         {
             "timestamp": timestamp,
-            "metric_name": "Volume Size Available",
+            "metric_name": "volume size available",
             "value": 400,
             "dimensions_json": '{"Volume":"vol-1"}',
         },

@@ -232,11 +232,14 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
 .cluster-meta { display: block; margin: 7px 0 0 41px; }
 .card-chevron { color: var(--muted); }
 .badge-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-block-start: 9px; }
-.health-badge, .monitor-badge, .update-badge { display: inline-flex; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 6px; font-size: 8px; font-weight: 680; white-space: nowrap; }
+.health-badge, .monitor-badge, .connectivity-badge, .update-badge { display: inline-flex; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 6px; font-size: 8px; font-weight: 680; white-space: nowrap; }
 .health-healthy { color: var(--ok); background: var(--green-bg); }
 .health-warning { color: var(--warn); background: var(--amber-bg); }
 .health-critical, .health-error { color: var(--crit2); background: var(--red-bg); }
 .health-unknown { color: var(--slate); background: var(--slate-bg); }
+.connectivity-connected { color: var(--ok); background: var(--green-bg); }
+.connectivity-error { color: var(--crit2); background: var(--red-bg); }
+.connectivity-unknown { color: var(--slate); background: var(--slate-bg); }
 .monitor-badge { color: var(--ok); background: var(--green-bg); }
 .monitor-stale { color: var(--warn); background: var(--amber-bg); }
 .small-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
@@ -245,6 +248,7 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
 .cluster-metrics button:last-child { border-inline-end: 0; }
 .cluster-metrics button:hover strong { color: var(--accent); }
 .cluster-metrics span { color: var(--muted); font-size: 8px; }
+.cluster-metrics span small { display: block; margin-block-start: 2px; color: var(--muted); font-size: 7px; font-weight: 400; }
 .cluster-metrics strong { overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .metric-critical strong { color: var(--crit2); }
 .metric-warning strong { color: var(--warn); }

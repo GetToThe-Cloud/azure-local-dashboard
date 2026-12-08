@@ -7,8 +7,10 @@ import pytest
 
 from app.updates import (
     ARM_BASE_URL,
+    CLUSTER_API_VERSION,
     UPDATE_API_VERSION,
     AzureLocalUpdateClient,
+    collect_cluster_live_status,
     collect_cluster_updates,
     update_collection_failure_status,
     update_status,
@@ -28,6 +30,33 @@ class FakeArmReader:
     def get_json(self, url: str) -> dict[str, Any]:
         self.urls.append(url)
         return self.responses[url]
+
+
+def test_collect_cluster_live_status_reads_connectivity_without_inference() -> None:
+    cluster_url = f"{ARM_BASE_URL}{CLUSTER_ID}?api-version={CLUSTER_API_VERSION}"
+    client = FakeArmReader(
+        {
+            cluster_url: {
+                "properties": {
+                    "status": "NotConnectedRecently",
+                    "connectivityStatus": "Disconnected",
+                    "lastSyncTimestamp": "2026-12-07T10:19:50Z",
+                }
+            }
+        }
+    )
+
+    result = collect_cluster_live_status(client, CLUSTER_ID, "2026-12-08T12:00:00Z")
+
+    assert result == {
+        "cluster_resource_status": "NotConnectedRecently",
+        "connectivity_status": "Disconnected",
+        "last_sync_timestamp": "2026-12-07T10:19:50Z",
+        "live_status_checked_at": "2026-12-08T12:00:00Z",
+        "live_status_collection_status": "available",
+        "live_status_error": None,
+    }
+    assert client.urls == [cluster_url]
 
 
 def test_collect_cluster_updates_reads_summary_updates_and_run_pages() -> None:

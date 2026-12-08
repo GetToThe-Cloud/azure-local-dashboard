@@ -39,6 +39,12 @@ from app.security import (
     utc_now,
 )
 from app.settings import Settings
+from app.updates import (
+    AzureLocalUpdateClient,
+    collect_cluster_live_status,
+    update_collection_error_code,
+    update_collection_failure_status,
+)
 
 logger = logging.getLogger(__name__)
 ROLES = {"Platform Admin", "Operations Admin", "Operator", "Viewer"}
@@ -90,6 +96,7 @@ def create_app(
     blob_store: BlobMonitoringStore | None = None,
     authentication_provider: AuthenticationProvider | None = None,
     logs_query_client_factory: Callable[[], Any] | None = None,
+    arm_json_client_factory: Callable[[], Any] | None = None,
 ) -> FastAPI:
     config = settings or Settings.from_env()
     config.validate_runtime()
@@ -111,6 +118,69 @@ def create_app(
     app.state.repository = state_repository
     app.state.monitoring_store = monitoring_store
     app.state.logs_query_client_factory = logs_query_client_factory
+    app.state.arm_json_client_factory = arm_json_client_factory
+
+    def with_live_cluster_status(clusters: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        enriched = [dict(cluster) for cluster in clusters]
+        if not enriched:
+            return enriched
+        factory = app.state.arm_json_client_factory
+        if factory is None and not config.subscriptions:
+            for cluster in enriched:
+                cluster.update(
+                    {
+                        "cluster_resource_status": None,
+                        "connectivity_status": None,
+                        "last_sync_timestamp": None,
+                        "live_status_checked_at": None,
+                        "live_status_collection_status": "unconfigured",
+                        "live_status_error": None,
+                    }
+                )
+            return enriched
+
+        credential = None
+        if factory is None:
+            from azure.identity import DefaultAzureCredential
+
+            credential = DefaultAzureCredential(exclude_interactive_browser_credential=True)
+            arm_client = AzureLocalUpdateClient(credential)
+        else:
+            arm_client = factory()
+        try:
+            for cluster in enriched:
+                checked_at = isoformat(utc_now())
+                try:
+                    cluster.update(
+                        collect_cluster_live_status(
+                            arm_client,
+                            str(cluster["id"]),
+                            checked_at,
+                        )
+                    )
+                except (AzureSdkError, ValueError) as error:
+                    error_code = update_collection_error_code(error)
+                    logger.warning(
+                        "Live Azure Local cluster status query failed",
+                        extra={"cluster_id": cluster.get("id"), "error": error_code},
+                    )
+                    cluster.update(
+                        {
+                            "cluster_resource_status": None,
+                            "connectivity_status": None,
+                            "last_sync_timestamp": None,
+                            "live_status_checked_at": checked_at,
+                            "live_status_collection_status": update_collection_failure_status(
+                                error
+                            ),
+                            "live_status_error": error_code,
+                        }
+                    )
+        finally:
+            arm_client.close()
+            if credential is not None:
+                credential.close()
+        return enriched
 
     @app.middleware("http")
     async def add_correlation_id(request: Request, call_next: Any) -> Response:
@@ -385,6 +455,7 @@ def create_app(
                 )
                 or item.get("health_status", "unknown").casefold() == health.casefold()
             ]
+        clusters = with_live_cluster_status(clusters)
         clusters = [with_storage_metrics(item) for item in clusters]
         total_storage_bytes = sum_nullable(item.get("total_storage_bytes") for item in clusters)
         used_storage_bytes = sum_nullable(item.get("used_storage_bytes") for item in clusters)
@@ -455,7 +526,7 @@ def create_app(
                 str(item.get("id", "")).casefold() == cluster_id.casefold()
                 and can_access_cluster(user, cluster_id)
             ):
-                return with_storage_metrics(item)
+                return with_storage_metrics(with_live_cluster_status([item])[0])
         raise HTTPException(status_code=404, detail="Cluster not found")
 
     @app.get("/api/history")
@@ -549,7 +620,19 @@ def create_app(
                 "reason": "No Log Analytics workspaces are configured",
             }
 
-        visible_ids = [str(item["id"]) for item in clusters]
+        resource_id_to_cluster: dict[str, str] = {}
+        visible_resource_ids: dict[str, str] = {}
+        for item in clusters:
+            cluster_resource_id = str(item["id"])
+            resource_id_to_cluster[cluster_resource_id.casefold()] = cluster_resource_id
+            visible_resource_ids.setdefault(cluster_resource_id.casefold(), cluster_resource_id)
+            for node_resource_id in item.get("arc_node_resource_ids") or []:
+                if isinstance(node_resource_id, str):
+                    resource_id_to_cluster[node_resource_id.casefold()] = cluster_resource_id
+                    visible_resource_ids.setdefault(
+                        node_resource_id.casefold(),
+                        node_resource_id,
+                    )
         cluster_names = {
             str(item["id"]).casefold(): str(item.get("name") or item["id"])
             for item in clusters
@@ -580,7 +663,7 @@ def create_app(
                         query_health_events(
                             logs_client,
                             workspace.workspace_id,
-                            visible_ids,
+                            list(visible_resource_ids.values()),
                             start,
                             end,
                             limit,
@@ -607,9 +690,18 @@ def create_app(
 
         events_by_id: dict[str, dict[str, Any]] = {}
         for row in rows:
+            source_resource_id = row.get("_ResourceId")
+            cluster_resource_id = (
+                resource_id_to_cluster.get(source_resource_id.casefold())
+                if isinstance(source_resource_id, str)
+                else None
+            )
+            if cluster_resource_id is None:
+                continue
             normalized = normalize_event(
                 row,
-                cluster_names.get(str(row.get("_ResourceId", "")).casefold()),
+                cluster_names.get(cluster_resource_id.casefold()),
+                cluster_resource_id,
             )
             if normalized is None:
                 continue

@@ -218,11 +218,21 @@ def test_events_api_limits_query_to_user_cluster_permissions(
         "/subscriptions/two/resourceGroups/rg/providers/"
         "Microsoft.AzureStackHCI/clusters/hidden"
     )
+    allowed_node_id = (
+        "/subscriptions/one/resourceGroups/rg/providers/"
+        "Microsoft.HybridCompute/machines/node-01"
+    )
+    hidden_node_id = (
+        "/subscriptions/two/resourceGroups/rg/providers/"
+        "Microsoft.HybridCompute/machines/node-02"
+    )
     store.summary["clusters"] = [
-        {"id": allowed_id, "name": "visible"},
-        {"id": hidden_id, "name": "hidden"},
+        {"id": allowed_id, "name": "visible", "arc_node_resource_ids": [allowed_node_id]},
+        {"id": hidden_id, "name": "hidden", "arc_node_resource_ids": [hidden_node_id]},
     ]
-    logs_client = FakeLogsQueryClient([response_for_rows([make_event_row(allowed_id)])])
+    logs_client = FakeLogsQueryClient(
+        [response_for_rows([make_event_row(allowed_node_id)])]
+    )
     settings = replace(
         client.app.state.settings,
         log_analytics_workspaces=(workspace,),
@@ -266,8 +276,11 @@ def test_events_api_limits_query_to_user_cluster_permissions(
         payload = response.json()
         assert payload["status"] == "available"
         assert [event["cluster_name"] for event in payload["events"]] == ["visible"]
+        assert payload["events"][0]["cluster_id"] == allowed_id
         assert allowed_id in logs_client.queries[0]["query"]
+        assert allowed_node_id in logs_client.queries[0]["query"]
         assert hidden_id not in logs_client.queries[0]["query"]
+        assert hidden_node_id not in logs_client.queries[0]["query"]
         assert logs_client.closed
 
 

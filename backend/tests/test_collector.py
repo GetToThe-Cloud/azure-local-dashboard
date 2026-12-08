@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 from azure.mgmt.resourcegraph.models import QueryRequest
 
 from app.collector import (
+    _collect_insights,
+    discover_cluster_nodes,
     discover_clusters,
     preserve_previous_insights,
     preserve_previous_updates,
@@ -37,6 +40,129 @@ def test_cluster_discovery_uses_supported_request_and_paginates() -> None:
     assert client.requests[0].subscriptions == ["subscription-id"]
     assert client.requests[0].options.top == 1000
     assert client.requests[1].options.skip_token == "next-page"
+
+
+def test_cluster_node_discovery_uses_parent_relationship_and_paginates() -> None:
+    cluster_a = "/subscriptions/test/clusters/cluster-a"
+    cluster_b = "/subscriptions/test/clusters/cluster-b"
+
+    class FakeResourceGraphClient:
+        def __init__(self) -> None:
+            self.requests = []
+
+        def resources(self, request: QueryRequest) -> SimpleNamespace:
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                return SimpleNamespace(
+                    data=[
+                        {
+                            "id": (
+                                "/subscriptions/test/providers/Microsoft.HybridCompute/"
+                                "machines/node-01"
+                            ),
+                            "parentClusterResourceId": cluster_a,
+                        }
+                    ],
+                    skip_token="next-page",
+                )
+            return SimpleNamespace(
+                data=[
+                    {
+                        "id": (
+                            "/subscriptions/test/providers/Microsoft.HybridCompute/"
+                            "machines/node-02"
+                        ),
+                        "parentClusterResourceId": cluster_b.upper(),
+                    }
+                ],
+                skip_token=None,
+            )
+
+    client = FakeResourceGraphClient()
+    nodes = discover_cluster_nodes(
+        client,  # type: ignore[arg-type]
+        ("subscription-id",),
+        [{"id": cluster_a}, {"id": cluster_b}],
+    )
+
+    assert nodes == {
+        cluster_a.casefold(): [
+            "/subscriptions/test/providers/Microsoft.HybridCompute/machines/node-01"
+        ],
+        cluster_b.casefold(): [
+            "/subscriptions/test/providers/Microsoft.HybridCompute/machines/node-02"
+        ],
+    }
+    assert "properties.parentClusterResourceId" in client.requests[0].query
+    assert cluster_a in client.requests[0].query
+    assert client.requests[1].options.skip_token == "next-page"
+
+
+def test_insights_collection_maps_arc_machine_events_to_parent_cluster(
+    monkeypatch: Any,
+) -> None:
+    cluster_id = "/subscriptions/test/clusters/cluster-a"
+    node_id = "/subscriptions/test/providers/Microsoft.HybridCompute/machines/node-01"
+    queried_ids: list[str] = []
+
+    class FakeLogsClient:
+        def __init__(self, credential: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    def fake_query_insights_events(
+        client: Any,
+        workspace_id: str,
+        resource_ids: list[str],
+    ) -> list[dict[str, Any]]:
+        queried_ids.extend(resource_ids)
+        return [
+            {
+                "_ResourceId": node_id,
+                "EventID": 3003,
+                "TimeGenerated": datetime.now(UTC),
+                "RenderedDescription": {
+                    "m_totalVmsUnknown": 0,
+                    "m_totalVmsRunning": 2,
+                    "m_totalVmsStopped": 1,
+                    "m_totalVmsFailed": 0,
+                    "m_totalVmsPaused": 0,
+                    "m_totalVmsSuspended": 0,
+                    "m_totalVmsStarting": 0,
+                    "m_totalVmsSnapshotting": 0,
+                    "m_totalVmsSaving": 0,
+                    "m_totalVmsStopping": 0,
+                    "m_totalVmsPausing": 0,
+                    "m_totalVmsResuming": 0,
+                },
+            }
+        ]
+
+    monkeypatch.setattr("app.collector.LogsQueryClient", FakeLogsClient)
+    monkeypatch.setattr("app.collector.query_insights_events", fake_query_insights_events)
+    cluster = {"id": cluster_id}
+    failures: list[dict[str, str]] = []
+    lease = SimpleNamespace(ensure_owned=lambda: None)
+    config = SimpleNamespace(
+        log_analytics_workspaces=(SimpleNamespace(workspace_id="workspace"),)
+    )
+
+    _collect_insights(
+        None,
+        config,  # type: ignore[arg-type]
+        [{"id": cluster_id, "arc_node_resource_ids": [node_id]}],
+        [cluster],
+        failures,
+        lease,  # type: ignore[arg-type]
+    )
+
+    assert cluster["running_vm_count"] == 2
+    assert cluster["vm_count"] == 3
+    assert failures == []
+    assert cluster_id.casefold() in queried_ids
+    assert node_id.casefold() in queried_ids
 
 
 def test_metric_queries_respect_the_azure_monitor_twenty_name_limit() -> None:
