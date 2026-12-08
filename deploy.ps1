@@ -145,6 +145,41 @@ function Invoke-Bootstrap {
         -Body $body | Out-Null
 }
 
+function Wait-ForDashboardVersion {
+    param(
+        [string] $BaseUrl,
+        [string] $ExpectedCommit,
+        [string] $ExpectedBuildTimestamp
+    )
+    $deadline = (Get-Date).AddMinutes(10)
+    $lastObservedVersion = 'unavailable'
+    $lastError = $null
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $version = Invoke-RestMethod -Uri "$BaseUrl/api/version" -TimeoutSec 20
+            $lastError = $null
+            $actualBuildTimestamp = ([DateTime]$version.build_timestamp).
+                ToUniversalTime().
+                ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            $lastObservedVersion = "$($version.commit) / $actualBuildTimestamp"
+            if (
+                $version.commit -eq $ExpectedCommit -and
+                $actualBuildTimestamp -eq $ExpectedBuildTimestamp
+            ) {
+                return
+            }
+        }
+        catch {
+            $lastError = $_.Exception.Message
+        }
+        Start-Sleep -Seconds 5
+    }
+    if ($lastError) {
+        throw "Dashboard did not serve the expected deployment before timeout. Expected commit '$ExpectedCommit' and build timestamp '$ExpectedBuildTimestamp'; last observed '$lastObservedVersion'. Last request error: $lastError"
+    }
+    throw "Dashboard did not serve the expected deployment before timeout. Expected commit '$ExpectedCommit' and build timestamp '$ExpectedBuildTimestamp'; last observed '$lastObservedVersion'."
+}
+
 Write-Host 'Validating deployment prerequisites...'
 if ($PSVersionTable.PSVersion.Major -lt 7) {
     throw 'PowerShell 7 or later is required.'
@@ -285,6 +320,7 @@ $gitSha = (& git rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) {
     throw 'Unable to read the current Git commit SHA.'
 }
+$buildTimestamp = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
 $bootstrapToken = if ($bootstrapNeeded) { New-BootstrapToken } else { '' }
 $deploymentParameters = [ordered]@{
     appName = $AppName
@@ -299,7 +335,7 @@ $deploymentParameters = [ordered]@{
     applicationImage = $image
     appVersion = $ImageTag
     gitSha = $gitSha
-    buildTimestamp = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    buildTimestamp = $buildTimestamp
     bootstrapAdminToken = $bootstrapToken
 }
 
@@ -312,6 +348,11 @@ $applicationUrl = Get-AzValue -Arguments @(
     '--query', "properties.configuration.ingress.fqdn", '--output', 'tsv'
 )
 $applicationUrl = "https://$applicationUrl"
+Wait-ForDashboardVersion `
+    -BaseUrl $applicationUrl `
+    -ExpectedCommit $gitSha `
+    -ExpectedBuildTimestamp $buildTimestamp
+
 if ($bootstrapNeeded) {
     $plainPassword = ConvertTo-PlainText -Value $AdminPassword
     try {
