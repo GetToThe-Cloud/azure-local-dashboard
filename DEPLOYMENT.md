@@ -45,11 +45,11 @@ The root `Dockerfile` builds the Vite frontend and installs the FastAPI backend 
 
 - `APP_ENV=production`, `APP_VERSION`, `GIT_SHA`, and `BUILD_TIMESTAMP`.
 - Managed-identity Azure Table and Blob endpoints.
-- `AZURE_SUBSCRIPTIONS`, `COLLECTION_INTERVAL_MINUTES`, and `RETENTION_DAYS`.
+- `AZURE_SUBSCRIPTIONS`, `COLLECTION_INTERVAL_MINUTES`, `UPDATE_COLLECTION_INTERVAL_HOURS`, and `RETENTION_DAYS`.
 - Optional `LOG_ANALYTICS_WORKSPACES`, a JSON array with `workspace_id` and `resource_id` for each Insights-enabled workspace.
 - A one-time `BOOTSTRAP_ADMIN_TOKEN` only during initial setup.
 
-The Container App is HTTPS-only, uses consumption resources, scales from zero to three replicas, and uses an HTTP concurrency rule. The scheduled job defaults to every five minutes and terminates after collection. The collector uses one shared managed identity and a renewable Blob lease. Check runtime support, quota, and API permissions in the target Azure environment before production.
+The Container App is HTTPS-only, uses consumption resources, scales from zero to three replicas, and uses an HTTP concurrency rule. The scheduled job defaults to every five minutes and terminates after collection. Metrics and Insights use that cadence; read-only Azure Local update resources are queried every six hours by default (`UPDATE_COLLECTION_INTERVAL_HOURS`, configurable from 1 to 168). The collector uses one shared managed identity and a renewable Blob lease. Check runtime support, quota, API-version availability, and read permissions in the target Azure environment before production.
 
 The default Storage account permits public network access but disables public blob access and shared-key authentication. Configure private endpoints, DNS, and Container Apps VNet integration before using this with storage accounts that require private connectivity.
 

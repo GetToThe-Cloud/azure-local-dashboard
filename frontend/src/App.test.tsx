@@ -17,6 +17,7 @@ import {
   Timeline,
   TrendChart,
   UpdateBadge,
+  UpdatesOverview,
 } from './App'
 
 describe('dashboard components', () => {
@@ -265,6 +266,7 @@ describe('dashboard components', () => {
         cluster={cluster}
         storageThresholds={{ storage_warning_percent: 75, storage_critical_percent: 85 }}
         collectionIntervalMinutes={5}
+        updateCollectionIntervalMinutes={360}
         staleLimitMs={600_000}
         onSelect={onSelect}
         onOpenRoute={onOpenRoute}
@@ -288,6 +290,51 @@ describe('dashboard components', () => {
     render(<DetailDrawer title="Details" body="Real API details" onClose={onClose} />)
     fireEvent.click(screen.getByRole('button', { name: 'Close' }))
     expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('shows update API state, missing values, freshness, and working cluster links', () => {
+    const onOpenRoute = vi.fn()
+    render(
+      <UpdatesOverview
+        clusters={[{
+          id: '/subscriptions/test/resourceGroups/rg/providers/Microsoft.AzureStackHCI/clusters/cluster-a',
+          name: 'cluster-a',
+          subscription_id: 'test',
+          resource_group: 'rg',
+          location: 'westeurope',
+          health_status: 'unknown',
+          node_count: null,
+          vm_count: null,
+          total_storage_bytes: null,
+          used_storage_bytes: null,
+          active_errors: null,
+          active_warnings: null,
+          current_version: null,
+          update_status: 'unavailable',
+          last_successful_update_at: null,
+          last_collected_at: null,
+          latest_metrics: {},
+          update_last_checked_at: null,
+          updates_collected_at: null,
+          update_collection_status: 'permission_denied',
+          update_collection_error: 'PermissionDenied',
+          updates: [],
+          update_runs: [],
+        }]}
+        intervalMinutes={360}
+        onOpenRoute={onOpenRoute}
+      />,
+    )
+
+    expect(screen.getByText('No rights: the collector cannot read Azure Local update resources.')).toBeInTheDocument()
+    expect(screen.getAllByText('—').length).toBeGreaterThan(0)
+    expect(screen.getByText(/Source: Azure Local Updates API/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Status unknown/ })).toHaveAttribute(
+      'title',
+      'No rights: the collector cannot read Azure Local update resources.',
+    )
+    fireEvent.click(screen.getByRole('button', { name: /View update packages and run history/ }))
+    expect(onOpenRoute).toHaveBeenCalledWith(expect.stringContaining('?tab=updates'))
   })
 
   it('renders loading skeletons without presenting placeholder metric values', () => {

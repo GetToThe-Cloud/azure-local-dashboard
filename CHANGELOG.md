@@ -11,15 +11,17 @@ All notable changes are documented here. This project follows Semantic Versionin
 - On-demand, read-only Azure Local event history with time/severity filters, raw event details, and backend-enforced cluster RBAC.
 - RBAC-filtered storage history and dashboard trend using exact-time-aligned `Volume Size Total` and `Volume Size Available` Parquet measurements.
 - Operations Admin storage threshold settings with input validation, ETag conditional persistence, audit records, and dashboard-wide application.
+- Read-only Azure Local update summary, update package, and update-run collection with configurable six-hour default cadence, backend cluster RBAC, and dashboard history.
 - Dashboard node/volume/aggregate-VM views and dimension-aware metric series/history.
 - English-language responsive dashboard shell with role-gated administration, URL-backed navigation and time range, API-backed KPIs, cluster tiles, data-freshness indicators, and a persistent light/dark switch.
-- Honest unavailable/empty states for individual VM inventory and update history; missing or non-aligned storage measurements are not estimated.
+- Honest unavailable/empty states for individual VM inventory; missing or non-aligned storage measurements are not estimated.
 - Component tests, a production bundle fixture sentinel, and opt-in Playwright navigation tests against an authenticated live API.
 
 ### Changed
 
 - Cluster-level metric summaries no longer select arbitrary node/VM dimension values.
 - Dashboard collection failures are filtered by cluster authorization.
+- Update availability aggregates remain unknown when any accessible cluster lacks a known update state.
 - Dashboard exposes storage, error/warning, update, uptime, and collection-interval aggregates from collected API data; staleness uses twice the configured interval.
 - API errors include a correlation ID for troubleshooting.
 - Deployment supports optional Log Analytics workspaces with workspace-scoped Log Analytics Reader role assignments.
@@ -39,4 +41,4 @@ All notable changes are documented here. This project follows Semantic Versionin
 ### Known limitations
 
 - Insights is optional and requires prior DCR/agent configuration; full event/fault history, individual VM inventory, and backfill are not collected.
-- Azure Local update state/history, a complete admin UI, Entra ID, password-reset email, private endpoints, real-Azure tests, and automated rollback are not implemented.
+- Individual VM inventory, a complete admin UI, Entra ID, password-reset email, private endpoints, real-Azure tests, and automated rollback are not implemented.

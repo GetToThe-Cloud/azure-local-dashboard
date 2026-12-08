@@ -19,6 +19,7 @@ import {
   Menu,
   Moon,
   Network,
+  PackageCheck,
   Search,
   RefreshCw,
   Server,
@@ -95,6 +96,33 @@ type InsightsMetrics = {
   used_memory_bytes: number | null
 }
 
+type UpdateRecord = {
+  id: string | null
+  name: string | null
+  display_name: string | null
+  version: string | null
+  state: string | null
+  installed_at: string | null
+  health_state: string | null
+  health_check_results: Record<string, unknown>[]
+  package_type: string | null
+  publisher: string | null
+  availability_type: string | null
+  release_link: string | null
+  progress_percentage: number | null
+}
+
+type UpdateRun = {
+  id: string | null
+  name: string | null
+  update_name: string
+  time_started: string | null
+  last_updated_at: string | null
+  duration: string | null
+  state: string | null
+  progress: Record<string, unknown> | null
+}
+
 type Cluster = {
   id: string
   name: string
@@ -114,7 +142,16 @@ type Cluster = {
   current_version: string | null
   available_version?: string | null
   update_status: string
+  update_summary_state?: string | null
+  update_last_checked_at?: string | null
   last_successful_update_at: string | null
+  update_health_state?: string | null
+  updates_collected_at?: string | null
+  update_collection_attempted_at?: string | null
+  update_collection_status?: string
+  update_collection_error?: string | null
+  updates?: UpdateRecord[]
+  update_runs?: UpdateRun[]
   last_collected_at: string | null
   latest_metrics: Record<string, MetricValue>
   latest_metric_series?: MetricSeries[]
@@ -131,6 +168,7 @@ type DashboardData = {
   generated_at: string | null
   last_successful_collection: string | null
   collection_interval_minutes: number
+  update_collection_interval_hours: number
   collection_failures: { cluster_id: string; error: string }[]
   total_clusters: number
   health_counts: Record<string, number>
@@ -231,7 +269,9 @@ type VersionInfo = {
 type CollectorStatus = {
   generated_at: string | null
   last_successful_collection: string | null
+  update_collection_interval_hours: number
   collection_failures: { cluster_id: string; error: string }[]
+  update_collection_failures: { cluster_id: string; error: string }[]
   configured_subscriptions: number
 }
 
@@ -261,6 +301,7 @@ const EMPTY_DASHBOARD: DashboardData = {
   generated_at: null,
   last_successful_collection: null,
   collection_interval_minutes: 5,
+  update_collection_interval_hours: 6,
   collection_failures: [],
   total_clusters: 0,
   health_counts: { healthy: 0, warning: 0, critical: 0, unknown: 0 },
@@ -670,7 +711,7 @@ function App() {
           <NavItem href="/vms" active={url.pathname === '/vms'} icon={<Cpu size={17} />} label={t('virtualMachines')} onNavigate={navigate} />
           <NavItem href="/storage" active={url.pathname === '/storage'} icon={<HardDrive size={17} />} label={t('storage')} onNavigate={navigate} />
           <NavItem href="/events" active={url.pathname === '/events'} icon={<TriangleAlert size={17} />} label={t('events')} onNavigate={navigate} badge={null} />
-          <NavItem href="/updates" active={url.pathname === '/updates'} icon={<FileClock size={17} />} label={t('updates')} onNavigate={navigate} badge={null} violet />
+          <NavItem href="/updates" active={url.pathname === '/updates'} icon={<FileClock size={17} />} label={t('updates')} onNavigate={navigate} badge={dashboard.updates_available} violet />
           {isOperationsAdmin && (
             <section className="nav-section">
               <h2>{t('administration')}</h2>
@@ -817,6 +858,7 @@ function App() {
                 range={range}
                 tab={url.searchParams.get('tab') || 'overview'}
                 collectionIntervalMinutes={dashboard.collection_interval_minutes}
+                updateCollectionIntervalMinutes={dashboard.update_collection_interval_hours * 60}
                 onBack={() => navigate('/clusters')}
                 onTabChange={(tab) => updateQuery('tab', tab)}
                 onOpenDetail={(title, body) => setSelectedDetail({ title, body })}
@@ -843,6 +885,7 @@ function App() {
               route={url.pathname}
               searchTerm={searchTerm}
               collectionIntervalMinutes={dashboard.collection_interval_minutes}
+              updateCollectionIntervalMinutes={dashboard.update_collection_interval_hours * 60}
               staleLimitMs={staleLimitMs}
               events={eventsQuery.data}
               eventsLoading={eventsQuery.isLoading}
@@ -1095,19 +1138,44 @@ export function UpdateBadge({
   status,
   currentVersion,
   availableVersion,
+  collectionStatus,
+  collectionError,
   onClick,
 }: {
   status: string
   currentVersion: string | null
   availableVersion?: string | null
+  collectionStatus?: string
+  collectionError?: string | null
   onClick: () => void
 }) {
   const label = status === 'available'
     ? `Update available: ${currentVersion ?? '—'} → ${availableVersion ?? '—'}`
-    : status === 'up_to_date' ? 'Up-to-date' : t('statusUnknown')
-  const tone = status === 'available' ? 'update-available' : status === 'up_to_date' ? 'update-current' : 'update-unknown'
+    : status === 'up_to_date'
+      ? 'Up-to-date'
+      : status === 'in_progress'
+        ? 'Update in progress'
+        : status === 'failed'
+          ? 'Update requires attention'
+          : t('statusUnknown')
+  const tone = status === 'available'
+    ? 'update-available'
+    : status === 'up_to_date'
+      ? 'update-current'
+      : status === 'in_progress'
+        ? 'update-in-progress'
+        : status === 'failed'
+          ? 'update-failed'
+          : 'update-unknown'
+  const title = collectionStatus === 'permission_denied'
+    ? 'No rights: the collector cannot read Azure Local update resources.'
+    : collectionStatus === 'collection_failed'
+      ? `Update query failed: ${collectionError ?? 'unknown error'}`
+      : status === 'unavailable'
+        ? 'Unavailable: update data has not been collected'
+        : label
   return (
-    <button className={`update-badge ${tone}`} onClick={onClick} title={status === 'unavailable' ? 'Unavailable: update data has not been collected' : label}>
+    <button className={`update-badge ${tone}`} onClick={onClick} title={title}>
       <CircleHelp size={14} /> {label}
     </button>
   )
@@ -1118,9 +1186,9 @@ export function Timeline({
   emptyReason,
   onSelect,
 }: {
-  items: { id: string; label: string; timestamp: string; status: string; detail: string }[]
+  items: TimelineItem[]
   emptyReason: string
-  onSelect: (item: { id: string; label: string; timestamp: string; status: string; detail: string }) => void
+  onSelect: (item: TimelineItem) => void
 }) {
   if (!items.length) return <EmptyState title="No update history" reason={emptyReason} />
   return (
@@ -1134,6 +1202,50 @@ export function Timeline({
       ))}
     </div>
   )
+}
+
+type TimelineItem = {
+  id: string
+  label: string
+  timestamp: string
+  status: string
+  detail: string
+}
+
+function updateTimelineItems(cluster: Cluster): TimelineItem[] {
+  const runs = (cluster.update_runs ?? []).map((run, index) => {
+    const state = run.state ?? 'Unknown'
+    const normalizedState = state.toLocaleLowerCase('en-US')
+    return {
+      id: run.id ?? `${run.update_name}:${run.time_started ?? index}`,
+      label: `${run.update_name} · ${state}`,
+      timestamp: run.time_started ?? run.last_updated_at ?? '',
+      status: ['failed', 'failure'].includes(normalizedState)
+        ? 'failed'
+        : ['succeeded', 'success'].includes(normalizedState)
+          ? 'success'
+          : ['inprogress', 'in_progress'].includes(normalizedState)
+            ? 'in-progress'
+            : 'unknown',
+      detail: JSON.stringify({
+        state: run.state,
+        time_started: run.time_started,
+        last_updated_at: run.last_updated_at,
+        duration: run.duration,
+        progress: run.progress,
+      }, null, 2),
+    }
+  })
+  const installed = (cluster.updates ?? [])
+    .filter((update) => update.installed_at)
+    .map((update, index) => ({
+      id: `${update.id ?? update.name ?? 'update'}:installed:${index}`,
+      label: `${update.display_name ?? update.version ?? update.name ?? 'Update'} · Installed`,
+      timestamp: update.installed_at ?? '',
+      status: 'success',
+      detail: JSON.stringify(update, null, 2),
+    }))
+  return [...runs, ...installed].sort((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp))
 }
 
 export function ChartPlaceholder({
@@ -1394,6 +1506,7 @@ function Dashboard({
   route,
   searchTerm,
   collectionIntervalMinutes,
+  updateCollectionIntervalMinutes,
   staleLimitMs,
   onFilterChange,
   onSelectCluster,
@@ -1422,6 +1535,7 @@ function Dashboard({
   route: string
   searchTerm: string
   collectionIntervalMinutes: number
+  updateCollectionIntervalMinutes: number
   staleLimitMs: number
   onFilterChange: (field: 'subscription' | 'resourceGroup' | 'health', value: string) => void
   onSelectCluster: (cluster: Cluster) => void
@@ -1558,6 +1672,7 @@ function Dashboard({
                 cluster={cluster}
                 storageThresholds={data.storage_thresholds}
                 collectionIntervalMinutes={collectionIntervalMinutes}
+                updateCollectionIntervalMinutes={updateCollectionIntervalMinutes}
                 staleLimitMs={staleLimitMs}
                 onSelect={() => onSelectCluster(cluster)}
                 onOpenRoute={onOpenRoute}
@@ -1574,6 +1689,7 @@ export function ClusterTile({
   cluster,
   storageThresholds,
   collectionIntervalMinutes,
+  updateCollectionIntervalMinutes,
   staleLimitMs,
   onSelect,
   onOpenRoute,
@@ -1581,6 +1697,7 @@ export function ClusterTile({
   cluster: Cluster
   storageThresholds: StorageThresholds
   collectionIntervalMinutes: number
+  updateCollectionIntervalMinutes: number
   staleLimitMs: number
   onSelect: () => void
   onOpenRoute: (path: string) => void
@@ -1623,9 +1740,28 @@ export function ClusterTile({
         />
       </button>
       <div className="cluster-footer-actions">
-        <UpdateBadge status={cluster.update_status} currentVersion={cluster.current_version} availableVersion={cluster.available_version} onClick={() => onOpenRoute(`${path}?tab=updates`)} />
+        <UpdateBadge
+          status={cluster.update_status}
+          currentVersion={cluster.current_version}
+          availableVersion={cluster.available_version}
+          collectionStatus={cluster.update_collection_status}
+          collectionError={cluster.update_collection_error}
+          onClick={() => onOpenRoute(`${path}?tab=updates`)}
+        />
         <span className="uptime-value" title="Not collected yet">Uptime —</span>
       </div>
+      <button
+        className="text-button last-update-link"
+        onClick={() => onOpenRoute(`${path}?tab=updates`)}
+        title={cluster.last_successful_update_at ? 'Source: Azure Local update summary' : 'Unavailable: Azure did not report lastUpdated'}
+      >
+        <Clock3 size={13} /> Last successful update: {formatDate(cluster.last_successful_update_at)}
+      </button>
+      <DataFreshness
+        source="Azure Local Updates API"
+        timestamp={cluster.updates_collected_at ?? null}
+        intervalMinutes={updateCollectionIntervalMinutes}
+      />
       <DataFreshness source="Azure Local collector" timestamp={cluster.last_collected_at} intervalMinutes={collectionIntervalMinutes} />
     </article>
   )
@@ -1648,6 +1784,7 @@ function ClusterDetail({
   range,
   tab,
   collectionIntervalMinutes,
+  updateCollectionIntervalMinutes,
   onBack,
   onTabChange,
   onOpenDetail,
@@ -1675,6 +1812,7 @@ function ClusterDetail({
   range: string
   tab: string
   collectionIntervalMinutes: number
+  updateCollectionIntervalMinutes: number
   onBack: () => void
   onTabChange: (tab: string) => void
   onOpenDetail: (title: string, body: string) => void
@@ -1690,6 +1828,7 @@ function ClusterDetail({
   const latestMetricSeries = cluster.latest_metric_series ?? []
   const nodes = cluster.nodes ?? []
   const volumes = cluster.volumes ?? []
+  const updateHistory = updateTimelineItems(cluster)
   const hasInsightsSnapshot = ['available', 'stale'].includes(cluster.insights_status ?? '')
     || (cluster.insights_status === 'collection_failed' && Boolean(cluster.insights_reported_at))
   const metricSeries: MetricSeries[] = latestMetricSeries.length
@@ -1699,6 +1838,31 @@ function ClusterDetail({
         metric_name,
         dimensions_json: '{}',
       }))
+  const updateBannerTone = cluster.update_status === 'available'
+    ? 'available'
+    : cluster.update_status === 'up_to_date'
+      ? 'current'
+      : cluster.update_status === 'failed'
+        ? 'failed'
+        : cluster.update_status === 'in_progress'
+          ? 'in-progress'
+          : 'unknown'
+  const updateBannerTitle = cluster.update_status === 'available'
+    ? `Update available: ${cluster.available_version ?? 'version unavailable'}`
+    : cluster.update_status === 'up_to_date'
+      ? 'Up to date'
+      : cluster.update_status === 'failed'
+        ? 'Update requires attention'
+        : cluster.update_status === 'in_progress'
+          ? 'Update in progress'
+          : t('statusUnknown')
+  const updateBannerNote = cluster.update_collection_status === 'permission_denied'
+    ? 'No rights: the collector cannot read Azure Local update resources.'
+    : cluster.update_collection_status === 'collection_failed'
+      ? `The latest update query failed (${cluster.update_collection_error ?? 'unknown error'}); the previous snapshot, if any, remains visible.`
+      : cluster.update_collection_status === 'unavailable'
+        ? 'The update summary is unavailable for this cluster.'
+        : `Current version: ${cluster.current_version ?? '—'} · Last checked by Azure: ${formatDate(cluster.update_last_checked_at ?? null)}`
 
   function exportCsv() {
     const rows = [
@@ -1748,11 +1912,11 @@ function ClusterDetail({
         </div>
       </div>
 
-      <div className={`update-banner update-${cluster.update_status === 'available' ? 'available' : cluster.update_status === 'up_to_date' ? 'current' : 'unknown'}`}>
+      <div className={`update-banner update-${updateBannerTone}`}>
         <CircleHelp size={18} />
         <div>
-          <strong>{cluster.update_status === 'available' ? `Update available: ${cluster.current_version ?? '—'}` : cluster.update_status === 'up_to_date' ? 'Up to date' : t('statusUnknown')}</strong>
-          <span>{cluster.update_status === 'available' || cluster.update_status === 'up_to_date' ? `Last checked: ${formatDate(cluster.last_collected_at)}` : 'Update data is not collected by the current API.'}</span>
+          <strong>{updateBannerTitle}</strong>
+          <span>{updateBannerNote}</span>
         </div>
         <button className="text-button" onClick={() => onTabChange('updates')}>Details <ChevronRight size={14} /></button>
       </div>
@@ -1956,7 +2120,59 @@ function ClusterDetail({
           />
         </TabsContent>
         <TabsContent value="updates">
-          <Timeline items={[]} emptyReason="Status unknown: availability, installation history, and progress are not collected. This monitor does not perform updates." onSelect={(item) => onOpenDetail(item.label, item.detail)} />
+          <div className="detail-grid">
+            <DetailCard icon={<Activity size={17} />} label="Current version" value={cluster.current_version ?? '—'} note={cluster.current_version ? 'Source: Azure Local update summary.' : 'Unavailable: currentVersion was not reported by Azure.'} />
+            <DetailCard icon={<Clock3 size={17} />} label="Last successful update" value={formatDate(cluster.last_successful_update_at)} note={cluster.last_successful_update_at ? 'Source: update summary lastUpdated.' : 'Unavailable: Azure did not report lastUpdated.'} />
+            <DetailCard icon={<Clock3 size={17} />} label="Azure last checked" value={formatDate(cluster.update_last_checked_at ?? null)} note={cluster.update_last_checked_at ? 'Source: update summary lastChecked.' : 'Unavailable: Azure did not report lastChecked.'} />
+          </div>
+          {cluster.updates?.length ? (
+            <div className="detail-panel">
+              <div className="panel-title-row"><div><h2>Update packages</h2><p>Read-only state from the Azure Local updates API.</p></div></div>
+              <div className="inventory-table">
+                {cluster.updates.map((update, index) => (
+                  <button
+                    className="inventory-row inventory-row-button update-package-row"
+                    key={update.id ?? update.name ?? `${update.version ?? 'update'}-${index}`}
+                    onClick={() => onOpenDetail(update.display_name ?? update.version ?? 'Update details', JSON.stringify(update, null, 2))}
+                  >
+                    <span><strong>{update.display_name ?? update.name ?? 'Update'}</strong><small>{update.package_type ?? 'Package type unavailable'}</small></span>
+                    <span>{update.version ?? '—'}</span>
+                    <span>{update.state ?? 'Unknown'}</span>
+                    <span>{formatDate(update.installed_at)}</span>
+                  </button>
+                ))}
+              </div>
+              <DataFreshness
+                source="Azure Local Updates API"
+                timestamp={cluster.updates_collected_at ?? null}
+                intervalMinutes={updateCollectionIntervalMinutes}
+              />
+            </div>
+          ) : (
+            <EmptyState
+              title="No update packages"
+              reason={cluster.update_collection_status === 'permission_denied'
+                ? 'No rights: the collector cannot read Azure Local update resources.'
+                : cluster.update_collection_status === 'collection_failed'
+                  ? `The latest update query failed (${cluster.update_collection_error ?? 'unknown error'}).`
+                  : cluster.update_collection_status === 'unavailable'
+                    ? 'The Azure Local update summary is unavailable for this cluster.'
+                    : 'No update resources were returned by Azure.'}
+            />
+          )}
+          <div className="detail-panel">
+            <div className="panel-title-row"><div><h2>Update run history</h2><p>Run state and progress are read-only; this monitor never starts or applies updates.</p></div></div>
+            <Timeline
+              items={updateHistory}
+              emptyReason="No update runs or installed-date records were returned by Azure."
+              onSelect={(item) => onOpenDetail(item.label, item.detail)}
+            />
+            <DataFreshness
+              source="Azure Local Update Runs API"
+              timestamp={cluster.updates_collected_at ?? null}
+              intervalMinutes={updateCollectionIntervalMinutes}
+            />
+          </div>
         </TabsContent>
       </Tabs>
       <DataFreshness source="Azure Local collector" timestamp={cluster.last_collected_at} intervalMinutes={collectionIntervalMinutes} />
@@ -1994,6 +2210,7 @@ function CollectorPage({
           <DetailCard icon={<Clock3 size={17} />} label="Last successful collection" value={formatDate(query.data.last_successful_collection)} note="Source: /api/admin/collector." />
           <DetailCard icon={<Activity size={17} />} label="Summary generated" value={formatDate(query.data.generated_at)} note="Latest collector summary." />
           <DetailCard icon={<Settings size={17} />} label="Interval" value={`${formatNumber(interval)} min`} note="Stale after twice this interval." />
+          <DetailCard icon={<Clock3 size={17} />} label="Update API interval" value={`${formatNumber(query.data.update_collection_interval_hours)} h`} note="Read-only update checks; Azure's lastChecked time is shown separately." />
           <DetailCard icon={<Boxes size={17} />} label="Configured subscriptions" value={formatNumber(query.data.configured_subscriptions)} note="Number of configured scopes." />
           <div className="detail-panel wide-panel">
             <h2>Collection errors</h2>
@@ -2002,6 +2219,14 @@ function CollectorPage({
                 <strong>{failure.cluster_id}</strong><span>{failure.error}</span>
               </button>
             )) : <EmptyState title="No reported errors" reason="The collector summary contains no errors." />}
+          </div>
+          <div className="detail-panel wide-panel">
+            <h2>Update collection errors</h2>
+            {query.data.update_collection_failures.length ? query.data.update_collection_failures.map((failure) => (
+              <button className="failure-row" key={failure.cluster_id} onClick={() => navigator.clipboard.writeText(failure.cluster_id)}>
+                <strong>{failure.cluster_id}</strong><span>{failure.error}</span>
+              </button>
+            )) : <EmptyState title="No update collection errors" reason="No update API collection failures are reported." />}
           </div>
         </div>
       ) : <EmptyState title={t('statusUnknown')} reason="Collector status has not been collected yet." />}
@@ -2274,14 +2499,91 @@ function UnavailablePage({
   }
   if (path === '/updates') {
     return (
-      <section className="page-section">
-        <div className="page-heading"><div><div className="eyebrow">LIFECYCLE</div><h1>Updates</h1><p className="page-subtitle">Update availability and history.</p></div></div>
-        <EmptyState title="Status unknown" reason="Update availability, installation status, and update history are not collected by the current API." action="View clusters" onAction={() => onOpenRoute('/clusters')} />
-        <DataFreshness source="Update data unavailable" timestamp={null} intervalMinutes={data.collection_interval_minutes} />
-      </section>
+      <UpdatesOverview
+        clusters={data.clusters}
+        intervalMinutes={data.update_collection_interval_hours * 60}
+        onOpenRoute={onOpenRoute}
+      />
     )
   }
   return <EmptyState title="Page not found" reason="This route does not exist." action="Go to overview" onAction={() => onOpenRoute('/')} />
+}
+
+export function UpdatesOverview({
+  clusters,
+  intervalMinutes,
+  onOpenRoute,
+}: {
+  clusters: Cluster[]
+  intervalMinutes: number
+  onOpenRoute: (path: string) => void
+}) {
+  return (
+    <section className="page-section">
+      <div className="page-heading">
+        <div><div className="eyebrow">LIFECYCLE</div><h1>Updates</h1><p className="page-subtitle">Read-only availability and installation state from the Azure Local updates API.</p></div>
+      </div>
+      {clusters.length === 0 ? (
+        <EmptyState title="No accessible clusters" reason="No cluster update data is available for this account." action="View clusters" onAction={() => onOpenRoute('/clusters')} />
+      ) : (
+        <div className="update-cluster-list">
+          {clusters.map((cluster) => {
+            const detailsPath = `/clusters/${encodeURIComponent(cluster.id)}?tab=updates`
+            const unavailableReason = cluster.update_collection_status === 'permission_denied'
+              ? 'No rights: the collector cannot read Azure Local update resources.'
+              : cluster.update_collection_status === 'collection_failed'
+                ? `The latest update query failed (${cluster.update_collection_error ?? 'unknown error'}); the previous snapshot, if any, remains visible.`
+                : cluster.update_collection_status === 'unavailable'
+                  ? 'The update summary is unavailable for this cluster.'
+                  : cluster.update_collection_status === 'available' && cluster.update_status === 'unavailable'
+                    ? `Azure returned an unknown update state (${cluster.update_summary_state ?? 'not reported'}).`
+                    : 'Update information has not been collected yet.'
+            return (
+              <article className="detail-panel update-cluster-card" key={cluster.id}>
+                <div className="panel-title-row">
+                  <div><h2>{cluster.name}</h2><p>{cluster.resource_group ?? 'Resource group unavailable'} · {cluster.subscription_id ?? 'Subscription unavailable'}</p></div>
+                  <UpdateBadge
+                    status={cluster.update_status}
+                    currentVersion={cluster.current_version}
+                    availableVersion={cluster.available_version}
+                    collectionStatus={cluster.update_collection_status}
+                    collectionError={cluster.update_collection_error}
+                    onClick={() => onOpenRoute(detailsPath)}
+                  />
+                </div>
+                <div className="update-summary-grid">
+                  <DetailCard icon={<Activity size={17} />} label="Current version" value={cluster.current_version ?? '—'} note={cluster.current_version ? 'Azure Local update summary.' : 'Unavailable: currentVersion was not reported by Azure.'} />
+                  <DetailCard
+                    icon={<PackageCheck size={17} />}
+                    label="Available version"
+                    value={cluster.available_version ?? '—'}
+                    note={cluster.update_status === 'available'
+                      ? 'Unavailable when Azure does not identify one unique candidate version.'
+                      : cluster.update_status === 'up_to_date'
+                        ? 'Azure reports that updates have been applied successfully.'
+                        : 'Unavailable: update state is unknown or inaccessible.'}
+                  />
+                  <DetailCard icon={<Clock3 size={17} />} label="Last successful update" value={formatDate(cluster.last_successful_update_at)} note={cluster.last_successful_update_at ? 'Source: update summary lastUpdated.' : 'Unavailable: Azure did not report lastUpdated.'} />
+                  <DetailCard icon={<Clock3 size={17} />} label="Azure last checked" value={formatDate(cluster.update_last_checked_at ?? null)} note={cluster.update_last_checked_at ? 'Source: update summary lastChecked.' : 'Unavailable: Azure did not report lastChecked.'} />
+                </div>
+                {cluster.update_status === 'unavailable' || cluster.update_collection_status === 'permission_denied' || cluster.update_collection_status === 'collection_failed' ? (
+                  <p className="update-reason">{unavailableReason}</p>
+                ) : null}
+                <DataFreshness
+                  source="Azure Local Updates API"
+                  timestamp={cluster.updates_collected_at ?? null}
+                  intervalMinutes={intervalMinutes}
+                />
+                <button className="text-button update-details-link" onClick={() => onOpenRoute(detailsPath)}>
+                  View update packages and run history <ChevronRight size={14} />
+                </button>
+              </article>
+            )
+          })}
+        </div>
+      )}
+    </section>
+  )
 }
 
 function DetailSkeleton() {

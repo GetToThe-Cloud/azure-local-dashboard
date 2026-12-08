@@ -26,6 +26,12 @@ from app.monitoring import (
 from app.repository import StateRepository, create_repository
 from app.security import isoformat, parse_datetime
 from app.settings import Settings
+from app.updates import (
+    AzureLocalUpdateClient,
+    collect_cluster_updates,
+    update_collection_error_code,
+    update_collection_failure_status,
+)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -179,6 +185,44 @@ def query_cluster_metrics(
     return rows
 
 
+def update_collection_due(
+    previous_cluster: dict[str, Any],
+    now: datetime,
+    interval_hours: int,
+) -> bool:
+    attempted_at = previous_cluster.get("update_collection_attempted_at")
+    if not isinstance(attempted_at, str):
+        return True
+    try:
+        previous_attempt = parse_datetime(attempted_at)
+    except (TypeError, ValueError):
+        return True
+    return now.astimezone(UTC) - previous_attempt >= timedelta(hours=interval_hours)
+
+
+def preserve_previous_updates(
+    cluster_summary: dict[str, Any],
+    previous_cluster: dict[str, Any],
+) -> None:
+    for field in (
+        "current_version",
+        "available_version",
+        "update_status",
+        "update_summary_state",
+        "update_last_checked_at",
+        "last_successful_update_at",
+        "update_health_state",
+        "updates_collected_at",
+        "update_collection_attempted_at",
+        "update_collection_status",
+        "update_collection_error",
+        "updates",
+        "update_runs",
+    ):
+        if field in previous_cluster:
+            cluster_summary[field] = previous_cluster[field]
+
+
 def collect_once(
     config: Settings,
     repository: StateRepository,
@@ -213,62 +257,88 @@ def _collect_under_lease(
     }
 
     monitor_clients: dict[str, MonitorManagementClient] = {}
-    for resource in resources:
-        lease.ensure_owned()
-        cluster_id = resource["id"]
-        subscription_id = resource["subscriptionId"]
-        start, end = checkpoint_window(
-            repository,
-            cluster_id,
-            config.collector_interval_minutes,
-            now,
-        )
-        try:
-            monitor = monitor_clients.get(subscription_id)
-            if monitor is None:
-                monitor = MonitorManagementClient(credential, subscription_id)
-                monitor_clients[subscription_id] = monitor
-            rows = query_cluster_metrics(
-                monitor,
-                cluster_id,
-                start,
-                end,
-                config.collector_interval_minutes,
-            )
-            monitoring_store.write_metrics(cluster_id, end, rows)
-            advance_checkpoint(repository, cluster_id, end)
-            cluster_summary = summarize_cluster(
-                resource,
-                isoformat(end),
-                last_metric_values(rows),
-                latest_metric_series(rows),
-            )
+    update_failures: list[dict[str, str]] = []
+    update_client = AzureLocalUpdateClient(credential)
+    try:
+        for resource in resources:
+            lease.ensure_owned()
+            cluster_id = resource["id"]
+            subscription_id = resource["subscriptionId"]
             previous_cluster = previous_clusters.get(cluster_id.casefold(), {})
-            if config.log_analytics_workspaces:
-                preserve_previous_insights(cluster_summary, previous_cluster)
-            clusters.append(cluster_summary)
-        except AzureError as error:
-            error_code = getattr(error, "error", None)
-            code = getattr(error_code, "code", None) or error.__class__.__name__
-            logger.error("Collection failed for cluster %s: %s", cluster_id, code)
-            failures.append({"cluster_id": cluster_id, "error": str(code)})
-            clusters.extend(
-                item
-                for item in [previous_clusters.get(cluster_id.casefold(), {})]
-                if item.get("id")
+            cluster_summary = (
+                dict(previous_cluster)
+                if previous_cluster
+                else summarize_cluster(resource, None, {}, [])
             )
-        except (OSError, RuntimeError, ValueError) as error:
-            logger.error(
-                "Collection failed for cluster %s: %s",
+            start, end = checkpoint_window(
+                repository,
                 cluster_id,
-                error.__class__.__name__,
+                config.collector_interval_minutes,
+                now,
             )
-            failures.append({"cluster_id": cluster_id, "error": error.__class__.__name__})
-            clusters.extend(
-                item
-                for item in [previous_clusters.get(cluster_id.casefold(), {})]
-                if item.get("id")
-            )
+            try:
+                monitor = monitor_clients.get(subscription_id)
+                if monitor is None:
+                    monitor = MonitorManagementClient(credential, subscription_id)
+                    monitor_clients[subscription_id] = monitor
+                rows = query_cluster_metrics(
+                    monitor,
+                    cluster_id,
+                    start,
+                    end,
+                    config.collector_interval_minutes,
+                )
+                monitoring_store.write_metrics(cluster_id, end, rows)
+                advance_checkpoint(repository, cluster_id, end)
+                cluster_summary = summarize_cluster(
+                    resource,
+                    isoformat(end),
+                    last_metric_values(rows),
+                    latest_metric_series(rows),
+                )
+                if config.log_analytics_workspaces:
+                    preserve_previous_insights(cluster_summary, previous_cluster)
+            except AzureError as error:
+                error_code = getattr(error, "error", None)
+                code = getattr(error_code, "code", None) or error.__class__.__name__
+                logger.error("Collection failed for cluster %s: %s", cluster_id, code)
+                failures.append({"cluster_id": cluster_id, "error": str(code)})
+            except (OSError, RuntimeError, ValueError) as error:
+                logger.error(
+                    "Collection failed for cluster %s: %s",
+                    cluster_id,
+                    error.__class__.__name__,
+                )
+                failures.append(
+                    {"cluster_id": cluster_id, "error": error.__class__.__name__}
+                )
+
+            preserve_previous_updates(cluster_summary, previous_cluster)
+            if update_collection_due(
+                previous_cluster,
+                now,
+                config.update_collection_interval_hours,
+            ):
+                attempted_at = isoformat(now)
+                cluster_summary["update_collection_attempted_at"] = attempted_at
+                try:
+                    cluster_summary.update(
+                        collect_cluster_updates(update_client, cluster_id, attempted_at)
+                    )
+                except (AzureError, OSError, RuntimeError, ValueError) as error:
+                    status = update_collection_failure_status(error)
+                    code = update_collection_error_code(error)
+                    logger.error(
+                        "Update collection failed for cluster %s: %s",
+                        cluster_id,
+                        code,
+                    )
+                    cluster_summary["update_collection_status"] = status
+                    cluster_summary["update_collection_error"] = code
+                    update_failures.append({"cluster_id": cluster_id, "error": code})
+            clusters.append(cluster_summary)
+    finally:
+        update_client.close()
 
     if config.log_analytics_workspaces:
         _collect_insights(
@@ -286,6 +356,7 @@ def _collect_under_lease(
         if not failures
         else previous_summary.get("last_successful_collection"),
         "collection_failures": failures,
+        "update_collection_failures": update_failures,
         "clusters": clusters,
     }
     lease.ensure_owned()

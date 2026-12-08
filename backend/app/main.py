@@ -411,6 +411,7 @@ def create_app(
             "generated_at": summary.get("generated_at"),
             "last_successful_collection": summary.get("last_successful_collection"),
             "collection_interval_minutes": config.collector_interval_minutes,
+            "update_collection_interval_hours": config.update_collection_interval_hours,
             "collection_failures": [
                 failure
                 for failure in summary.get("collection_failures", [])
@@ -437,7 +438,7 @@ def create_app(
             "active_warnings": sum_nullable(item.get("active_warnings") for item in clusters),
             "updates_available": (
                 sum(state == "available" for state in known_update_states)
-                if known_update_states
+                if clusters and len(known_update_states) == len(clusters)
                 else None
             ),
             "average_uptime_seconds": sum(uptimes) / len(uptimes) if uptimes else None,
@@ -957,9 +958,15 @@ def create_app(
         return {
             "generated_at": summary.get("generated_at"),
             "last_successful_collection": summary.get("last_successful_collection"),
+            "update_collection_interval_hours": config.update_collection_interval_hours,
             "collection_failures": [
                 failure
                 for failure in summary.get("collection_failures", [])
+                if can_access_cluster(user, failure.get("cluster_id", ""))
+            ],
+            "update_collection_failures": [
+                failure
+                for failure in summary.get("update_collection_failures", [])
                 if can_access_cluster(user, failure.get("cluster_id", ""))
             ],
             "configured_subscriptions": len(config.subscriptions),

@@ -46,6 +46,7 @@ def client(tmp_path: Any) -> TestClient:
         summary_container="summaries",
         subscriptions=(),
         collector_interval_minutes=5,
+        update_collection_interval_hours=6,
         retention_days=365,
         log_analytics_workspaces=(),
         static_dir=str(tmp_path / "missing"),
