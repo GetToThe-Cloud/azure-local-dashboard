@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -50,6 +51,93 @@ def test_bootstrap_is_one_time_and_uses_secure_session(client: TestClient) -> No
         },
     )
     assert response.status_code == 409
+
+
+def test_api_errors_include_correlation_id(client: TestClient) -> None:
+    response = client.get("/api/dashboard")
+    assert response.status_code == 401
+    correlation_id = response.headers.get("x-correlation-id")
+    assert correlation_id is not None
+    assert len(correlation_id) == 32
+
+
+def test_dashboard_marks_aggregates_unknown_when_no_clusters_are_collected(
+    client: TestClient,
+) -> None:
+    bootstrap_admin(client)
+
+    dashboard = client.get("/api/dashboard").json()
+
+    assert dashboard["total_clusters"] == 0
+    for field in (
+        "total_vms",
+        "running_vms",
+        "stopped_vms",
+        "total_storage_bytes",
+        "used_storage_bytes",
+        "active_errors",
+        "active_warnings",
+    ):
+        assert dashboard[field] is None
+
+
+def test_dashboard_uses_api_metrics_and_marks_clusters_stale_after_two_intervals(
+    client: TestClient,
+) -> None:
+    bootstrap_admin(client)
+    now = datetime.now(UTC)
+    current_cluster = {
+        "id": (
+            "/subscriptions/one/resourceGroups/rg/providers/"
+            "Microsoft.AzureStackHCI/clusters/current"
+        ),
+        "name": "current",
+        "subscription_id": "one",
+        "resource_group": "rg",
+        "health_status": "healthy",
+        "last_collected_at": (now - timedelta(minutes=9)).isoformat(),
+        "latest_metrics": {},
+        "used_storage_bytes": 50,
+        "total_storage_bytes": 100,
+        "active_errors": 2,
+        "active_warnings": 1,
+        "update_status": "available",
+        "nodes": [{"uptime_seconds": 600}],
+        "volumes": [{"name": "volume-a", "used_bytes": 30, "total_bytes": 50}],
+    }
+    stale_cluster = {
+        "id": (
+            "/subscriptions/one/resourceGroups/rg/providers/"
+            "Microsoft.AzureStackHCI/clusters/stale"
+        ),
+        "name": "stale",
+        "subscription_id": "one",
+        "resource_group": "rg",
+        "health_status": "unknown",
+        "last_collected_at": (now - timedelta(minutes=11)).isoformat(),
+        "latest_metrics": {},
+        "used_storage_bytes": 50,
+        "total_storage_bytes": 100,
+        "active_errors": 3,
+        "active_warnings": 4,
+        "update_status": "up_to_date",
+        "nodes": [{"uptime_seconds": 1200}],
+        "volumes": [{"name": "volume-b", "used_bytes": None, "total_bytes": None}],
+    }
+    client.app.state.monitoring_store.summary["clusters"] = [current_cluster, stale_cluster]
+
+    response = client.get("/api/dashboard")
+
+    assert response.status_code == 200
+    dashboard = response.json()
+    assert dashboard["stale_clusters"] == 1
+    assert dashboard["storage_used_percent"] == 50.0
+    assert dashboard["active_errors"] == 5
+    assert dashboard["active_warnings"] == 5
+    assert dashboard["updates_available"] == 1
+    assert dashboard["average_uptime_seconds"] == 900
+    assert dashboard["clusters"][0]["volumes"][0]["used_percent"] == 60.0
+    assert dashboard["clusters"][1]["volumes"][0]["used_percent"] is None
 
 
 def test_login_requires_csrf_and_authenticates_local_account(client: TestClient) -> None:

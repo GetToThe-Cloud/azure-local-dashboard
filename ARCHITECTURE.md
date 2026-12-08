@@ -21,6 +21,18 @@ flowchart LR
 
 The web/API container has `minReplicas: 0`; the scheduled job is independent of dashboard traffic and exits after each collection run. The job uses a 60-second Blob lease with renewal to prevent overlapping executions. Azure SDK retry policies are used for transient control-plane and storage errors; failures are included in the dashboard summary and job logs.
 
+## Frontend and current UI contract
+
+![Azure Local Operations Monitor dashboard in its API-backed empty state](docs/screenshots/operations-monitor-empty.png)
+
+_This screenshot was captured from the local application with an authenticated local account and an unconfigured Azure collector. The API returned no visible clusters; unavailable telemetry is shown as such, with no monitoring fixtures or mock production values._
+
+The React application uses TanStack Query for authenticated reads from `/api/dashboard`, `/api/version`, `/api/cluster`, `/api/history`, and the protected admin endpoints. The backend filters cluster data by the current user's role and exact resource-ID grants before returning it; UI role gates are presentation only. URL routes and query parameters carry list filters, detail tabs, and the global time range so dashboard links can be shared.
+
+Each data panel identifies its source and latest collection time. Missing values render as unavailable, and collected data is marked stale after twice the configured collection interval. Overview KPIs and cluster tiles use backend aggregates; storage percentages are computed by the API from collected byte counts. Historical charts use supported `/api/history` series only. Overview storage-trend and event charts remain clickable empty states because the current API does not provide those historical aggregates; the event list likewise remains empty because full event history is not collected.
+
+The English-language interface includes separate health/update states, Platform Admin-only user/audit/collector sections, repository-backed documentation pages, retryable API errors with correlation IDs, and responsive dark/light themes. Dark mode is the default; the user's theme selection persists in local storage. Dates use `dd-MM-yyyy HH:mm` in the user's local time zone, and numbers use English formatting. The `/vms`, `/storage`, `/events`, and `/updates` destinations remain navigable but explicitly explain the missing API capability rather than displaying fabricated inventory or history.
+
 ## Verified Azure Local data sources
 
 Validation was performed against Microsoft Learn on 2026-12-08:
