@@ -219,8 +219,8 @@ class BlobMonitoringStore:
             ]
             if metric_names:
                 placeholders = ", ".join("?" for _ in metric_names)
-                metric_filter = f"AND metric_name IN ({placeholders})"
-                parameters.extend(metric_names)
+                metric_filter = f"AND lower(metric_name) IN ({placeholders})"
+                parameters.extend(name.casefold() for name in metric_names)
             query = f"""
                 SELECT timestamp, cluster_id, metric_name, unit, aggregation,
                        value, dimensions_json
@@ -269,6 +269,7 @@ def summarize_cluster(
     latest_metric_series: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Keep unknown values explicit; ARM resource shape alone does not prove health."""
+    total_storage_bytes, used_storage_bytes = storage_values_from_metrics(latest_metrics)
     return {
         "id": resource["id"],
         "name": resource["name"],
@@ -278,8 +279,8 @@ def summarize_cluster(
         "health_status": "unknown",
         "node_count": None,
         "vm_count": None,
-        "total_storage_bytes": None,
-        "used_storage_bytes": None,
+        "total_storage_bytes": total_storage_bytes,
+        "used_storage_bytes": used_storage_bytes,
         "storage_used_percent": None,
         "active_errors": None,
         "active_warnings": None,
@@ -299,6 +300,7 @@ def summarize_cluster(
         "last_collected_at": last_collected_at,
         "latest_metrics": latest_metrics,
         "latest_metric_series": latest_metric_series or [],
+        "arc_node_resource_ids": resource.get("arc_node_resource_ids", []),
         "insights_status": "unconfigured",
         "insights_reported_at": None,
         "nodes": [],
@@ -306,6 +308,29 @@ def summarize_cluster(
         "vm_states": None,
         "insights_metrics": None,
     }
+
+
+def storage_values_from_metrics(
+    latest_metrics: dict[str, dict[str, Any]],
+) -> tuple[int | float | None, int | float | None]:
+    values = {
+        name.casefold(): item.get("value")
+        for name, item in latest_metrics.items()
+        if isinstance(item, dict)
+    }
+    total = values.get("volume size total")
+    available = values.get("volume size available")
+    if (
+        type(total) not in (int, float)
+        or type(available) not in (int, float)
+        or not math.isfinite(total)
+        or not math.isfinite(available)
+        or total < 0
+        or available < 0
+        or available > total
+    ):
+        return None, None
+    return total, total - available
 
 
 def last_metric_values(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -363,8 +388,11 @@ def build_storage_history(
 ) -> list[dict[str, Any]]:
     grouped: dict[tuple[datetime, str], dict[str, float]] = {}
     for row in rows:
-        metric_name = row.get("metric_name")
-        if metric_name not in {"Volume Size Total", "Volume Size Available"}:
+        metric_name = {
+            "volume size total": "Volume Size Total",
+            "volume size available": "Volume Size Available",
+        }.get(str(row.get("metric_name", "")).casefold())
+        if metric_name is None:
             continue
         timestamp = row.get("timestamp")
         if isinstance(timestamp, str):

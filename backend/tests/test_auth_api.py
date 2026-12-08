@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi.testclient import TestClient
+
+from app.main import create_app
+from app.updates import ARM_BASE_URL, CLUSTER_API_VERSION
 
 
 def csrf(client: TestClient) -> str:
@@ -79,6 +83,66 @@ def test_dashboard_marks_aggregates_unknown_when_no_clusters_are_collected(
         "active_warnings",
     ):
         assert dashboard[field] is None
+
+
+def test_dashboard_reads_live_connectivity_separately_from_insights_health(
+    client: TestClient,
+) -> None:
+    cluster_id = (
+        "/subscriptions/00000000-0000-0000-0000-000000000001/"
+        "resourceGroups/rg/providers/Microsoft.AzureStackHCI/clusters/cluster-a"
+    )
+    client.app.state.monitoring_store.summary["clusters"] = [
+        {
+            "id": cluster_id,
+            "name": "cluster-a",
+            "health_status": "unknown",
+            "latest_metrics": {},
+        }
+    ]
+    cluster_url = f"{ARM_BASE_URL}{cluster_id}?api-version={CLUSTER_API_VERSION}"
+
+    class FakeArmJsonClient:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+            self.closed = False
+
+        def get_json(self, url: str) -> dict[str, Any]:
+            self.urls.append(url)
+            return {
+                "properties": {
+                    "status": "NotConnectedRecently",
+                    "connectivityStatus": "Disconnected",
+                    "lastSyncTimestamp": "2026-12-07T10:19:50Z",
+                }
+            }
+
+        def close(self) -> None:
+            self.closed = True
+
+    arm_client = FakeArmJsonClient()
+    settings = replace(
+        client.app.state.settings,
+        subscriptions=("00000000-0000-0000-0000-000000000001",),
+    )
+    app = create_app(
+        settings,
+        client.app.state.repository,
+        client.app.state.monitoring_store,
+        arm_json_client_factory=lambda: arm_client,
+    )
+    with TestClient(app) as configured_client:
+        bootstrap_admin(configured_client)
+        response = configured_client.get("/api/dashboard")
+
+    assert response.status_code == 200
+    cluster = response.json()["clusters"][0]
+    assert cluster["health_status"] == "unknown"
+    assert cluster["connectivity_status"] == "Disconnected"
+    assert cluster["cluster_resource_status"] == "NotConnectedRecently"
+    assert cluster["live_status_collection_status"] == "available"
+    assert arm_client.urls == [cluster_url]
+    assert arm_client.closed
 
 
 def test_dashboard_uses_api_metrics_and_marks_clusters_stale_after_two_intervals(

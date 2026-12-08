@@ -130,6 +130,12 @@ type Cluster = {
   resource_group: string | null
   location: string | null
   health_status: 'healthy' | 'warning' | 'critical' | 'unknown' | string
+  cluster_resource_status?: string | null
+  connectivity_status?: string | null
+  last_sync_timestamp?: string | null
+  live_status_checked_at?: string | null
+  live_status_collection_status?: string
+  live_status_error?: string | null
   node_count: number | null
   vm_count: number | null
   running_vm_count?: number | null
@@ -1719,6 +1725,7 @@ export function ClusterTile({
         <span className="cluster-meta">{cluster.resource_group || 'Resource group unavailable'}</span>
         <span className="badge-row">
           <StatusBadge status={cluster.health_status} />
+          <ConnectivityBadge cluster={cluster} />
           <span className={`monitor-badge ${stale ? 'monitor-stale' : ''}`} title={stale ? 'Collection is older than twice the configured interval' : 'Collection is current'}>
             <span className="small-dot" /> {stale ? 'Stale' : 'Current'}
           </span>
@@ -1726,7 +1733,7 @@ export function ClusterTile({
       </button>
       <div className="cluster-metrics">
         <button onClick={() => onOpenRoute(`${path}?tab=nodes`)}><span>Nodes</span><strong title={cluster.node_count === null ? 'Not collected yet' : undefined}>{formatOptional(cluster.node_count)}</strong></button>
-        <button onClick={() => onOpenRoute(`${path}?tab=vms`)}><span>VMs</span><strong title={cluster.vm_count === null ? 'Not collected yet' : undefined}>{formatOptional(cluster.vm_count)}</strong></button>
+        <button onClick={() => onOpenRoute(`${path}?tab=vms`)}><span>VMs <small>{formatOptional(cluster.running_vm_count)} running</small></span><strong title={cluster.vm_count === null ? 'Not collected yet' : 'Total virtual machines'}>{formatOptional(cluster.vm_count)}</strong></button>
         <button onClick={() => onOpenRoute(`${path}?tab=events&severity=critical`)} className="metric-critical"><span>Errors</span><strong title={cluster.active_errors === null ? 'Unavailable: no event metrics in Log Analytics' : undefined}>{formatOptional(cluster.active_errors)}</strong></button>
         <button onClick={() => onOpenRoute(`${path}?tab=events&severity=warning`)} className="metric-warning"><span>Warnings</span><strong title={cluster.active_warnings === null ? 'Unavailable: no event metrics in Log Analytics' : undefined}>{formatOptional(cluster.active_warnings)}</strong></button>
       </div>
@@ -1873,6 +1880,8 @@ function ClusterDetail({
       ['Subscription', cluster.subscription_id ?? ''],
       ['Location', cluster.location ?? ''],
       ['Status', cluster.health_status],
+      ['Connectivity', cluster.connectivity_status ?? ''],
+      ['Running VMs', formatOptional(cluster.running_vm_count)],
       ['Version', cluster.current_version ?? ''],
       ['Last collected', cluster.last_collected_at ?? ''],
       ...metricSeries.map((metric) => [
@@ -1906,6 +1915,7 @@ function ClusterDetail({
         </div>
         <div className="detail-actions">
           <StatusBadge status={cluster.health_status} />
+          <ConnectivityBadge cluster={cluster} />
           <a className="button button-secondary" href={`https://portal.azure.com/#@/resource/${encodeURIComponent(cluster.id)}`} target="_blank" rel="noreferrer">Open in Azure portal</a>
           <button className="button button-secondary" onClick={exportCsv}>Export report (CSV)</button>
           <button className="button button-secondary" onClick={() => window.print()}>Save as PDF</button>
@@ -1933,8 +1943,22 @@ function ClusterDetail({
         <TabsContent value="overview">
           <div className="detail-grid">
             <DetailCard icon={<Activity size={17} />} label="Status" value={capitalize(cluster.health_status)} note={hasInsightsSnapshot ? 'Reported by Azure Local Insights.' : 'Status is not inferred from resource presence alone.'} />
+            <DetailCard
+              icon={<Network size={17} />}
+              label="Azure connectivity"
+              value={connectivityLabel(cluster)}
+              note={cluster.live_status_collection_status === 'available'
+                ? `Live ARM status checked ${formatDate(cluster.live_status_checked_at ?? null)} · Last sync ${formatDate(cluster.last_sync_timestamp ?? null)}`
+                : cluster.live_status_collection_status === 'permission_denied'
+                  ? 'The application identity cannot read this cluster status.'
+                  : cluster.live_status_collection_status === 'unconfigured'
+                    ? 'Live Azure status is not configured for this deployment.'
+                    : cluster.live_status_collection_status === 'collection_failed'
+                      ? `Live status query failed (${cluster.live_status_error ?? 'unknown error'}).`
+                      : 'Live Azure connectivity is unknown.'}
+            />
             <DetailCard icon={<Server size={17} />} label="Nodes" value={formatOptional(cluster.node_count)} note={hasInsightsSnapshot ? `Reported by event 3000 · ${snapshotTimestampLabel(cluster.insights_event_timestamps?.['3000'], collectionIntervalMinutes)}` : 'Not collected yet: Azure Local Insights is unavailable.'} />
-            <DetailCard icon={<Cpu size={17} />} label="Virtual machines" value={formatOptional(cluster.vm_count)} note={cluster.vm_states ? 'Aggregated state from event 3003; no VM inventory.' : 'Not collected yet: VM states are unavailable.'} />
+            <DetailCard icon={<Cpu size={17} />} label="Virtual machines" value={formatOptional(cluster.vm_count)} note={`${formatOptional(cluster.running_vm_count)} running · ${cluster.vm_states ? 'Aggregated state from event 3003; no VM inventory.' : 'VM state counts are unavailable.'}`} />
             <DetailCard icon={<HardDrive size={17} />} label="Storage used" value={formatOptionalBytes(cluster.used_storage_bytes)} note={hasInsightsSnapshot ? `Reported by Insights · ${snapshotTimestampLabel(cluster.insights_event_timestamps?.['3002'], collectionIntervalMinutes)}` : 'Unavailable: no capacity metric in Log Analytics.'} />
           </div>
           <div className="detail-panel">
@@ -2621,6 +2645,35 @@ export function StatusPill({ status }: { status: string }) {
 
 function StatusBadge({ status }: { status: string }) {
   return <StatusPill status={status} />
+}
+
+function connectivityLabel(cluster: Cluster) {
+  if (cluster.live_status_collection_status === 'permission_denied') return 'Access denied'
+  if (cluster.live_status_collection_status === 'collection_failed') return 'Query failed'
+  if (cluster.live_status_collection_status === 'unconfigured') return 'Not configured'
+  if (cluster.live_status_collection_status === 'unavailable') return 'Unavailable'
+  return cluster.connectivity_status ? capitalize(cluster.connectivity_status) : 'Unknown'
+}
+
+function ConnectivityBadge({ cluster }: { cluster: Cluster }) {
+  const label = connectivityLabel(cluster)
+  const normalized = cluster.connectivity_status?.toLowerCase()
+  const tone = cluster.live_status_collection_status === 'permission_denied'
+    || cluster.live_status_collection_status === 'collection_failed'
+    || normalized === 'disconnected'
+    ? 'error'
+    : cluster.live_status_collection_status === 'available' && normalized === 'connected'
+      ? 'connected'
+      : 'unknown'
+  return (
+    <span
+      className={`connectivity-badge connectivity-${tone}`}
+      title={`Azure connectivity: ${label}${cluster.live_status_checked_at ? ` · checked ${formatDate(cluster.live_status_checked_at)}` : ''}`}
+      aria-label={`Azure connectivity: ${label}`}
+    >
+      <Network size={12} /> Azure {label}
+    </span>
+  )
 }
 
 function AuthScreen({

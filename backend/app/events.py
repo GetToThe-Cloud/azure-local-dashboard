@@ -100,7 +100,11 @@ def query_health_events(
     return records
 
 
-def normalize_event(row: dict[str, Any], cluster_name: str | None = None) -> dict[str, Any] | None:
+def normalize_event(
+    row: dict[str, Any],
+    cluster_name: str | None = None,
+    cluster_id: str | None = None,
+) -> dict[str, Any] | None:
     resource_id = row.get("_ResourceId")
     if not isinstance(resource_id, str):
         return None
@@ -153,7 +157,7 @@ def normalize_event(row: dict[str, Any], cluster_name: str | None = None) -> dic
         "first_seen": first_seen.isoformat().replace("+00:00", "Z"),
         "last_seen": last_seen.isoformat().replace("+00:00", "Z"),
         "occurrence_count": occurrence_count,
-        "cluster_id": resource_id,
+        "cluster_id": cluster_id or resource_id,
         "cluster_name": cluster_name or resource_id,
         "node": computer if isinstance(computer, str) else None,
         "message": message,

@@ -248,8 +248,12 @@ describe('dashboard components', () => {
       resource_group: 'rg',
       location: 'westeurope',
       health_status: 'unknown',
+      connectivity_status: 'Disconnected',
+      live_status_collection_status: 'available',
+      live_status_checked_at: '2026-12-08T12:00:00Z',
       node_count: null,
-      vm_count: null,
+      vm_count: 5,
+      running_vm_count: 2,
       total_storage_bytes: null,
       used_storage_bytes: null,
       storage_used_percent: null,
@@ -276,6 +280,9 @@ describe('dashboard components', () => {
     expect(onSelect).toHaveBeenCalledOnce()
     fireEvent.click(screen.getByRole('button', { name: /Status unknown/ }))
     expect(onOpenRoute).toHaveBeenCalledWith(expect.stringContaining('tab=updates'))
+    expect(screen.getByLabelText('Azure connectivity: Disconnected')).toBeInTheDocument()
+    expect(screen.getByText('2 running')).toBeInTheDocument()
+    expect(screen.getByText('5', { selector: 'strong' })).toBeInTheDocument()
     expect(screen.getAllByText('—').length).toBeGreaterThan(0)
     expect(screen.getAllByText('Stale').length).toBeGreaterThan(0)
   })

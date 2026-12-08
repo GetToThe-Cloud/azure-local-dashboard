@@ -39,6 +39,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("azure_local_collector")
 METRIC_NAME_BATCH_SIZE = 20
+CLUSTER_NODE_ID_BATCH_SIZE = 100
 
 
 class CollectorAlreadyRunning(RuntimeError):
@@ -109,6 +110,48 @@ def discover_clusters(
         if not result.skip_token:
             return resources
         request.options.skip_token = result.skip_token
+
+
+def discover_cluster_nodes(
+    client: ResourceGraphClient,
+    subscriptions: tuple[str, ...],
+    cluster_resources: list[dict[str, Any]],
+) -> dict[str, list[str]]:
+    cluster_ids = [
+        resource["id"]
+        for resource in cluster_resources
+        if isinstance(resource.get("id"), str)
+    ]
+    nodes_by_cluster: dict[str, list[str]] = {
+        cluster_id.casefold(): [] for cluster_id in cluster_ids
+    }
+    for offset in range(0, len(cluster_ids), CLUSTER_NODE_ID_BATCH_SIZE):
+        cluster_batch = cluster_ids[offset : offset + CLUSTER_NODE_ID_BATCH_SIZE]
+        resource_literals = ", ".join(
+            "'" + cluster_id.replace("'", "''") + "'" for cluster_id in cluster_batch
+        )
+        request = QueryRequest(
+            subscriptions=list(subscriptions),
+            query=(
+                "Resources "
+                "| where type =~ 'microsoft.hybridcompute/machines' "
+                "| extend parentClusterResourceId = tostring(properties.parentClusterResourceId) "
+                f"| where parentClusterResourceId in~ ({resource_literals}) "
+                "| project id, parentClusterResourceId"
+            ),
+            options=QueryRequestOptions(top=1000),
+        )
+        while True:
+            result = client.resources(request)
+            for item in result.data:
+                resource_id = item.get("id")
+                parent_id = item.get("parentClusterResourceId")
+                if isinstance(resource_id, str) and isinstance(parent_id, str):
+                    nodes_by_cluster.setdefault(parent_id.casefold(), []).append(resource_id)
+            if not result.skip_token:
+                break
+            request.options.skip_token = result.skip_token
+    return nodes_by_cluster
 
 
 def checkpoint_window(
@@ -246,6 +289,16 @@ def _collect_under_lease(
     credential = DefaultAzureCredential(exclude_interactive_browser_credential=True)
     resource_graph = ResourceGraphClient(credential)
     resources = discover_clusters(resource_graph, config.subscriptions)
+    nodes_by_cluster = (
+        discover_cluster_nodes(resource_graph, config.subscriptions, resources)
+        if config.log_analytics_workspaces
+        else {}
+    )
+    for resource in resources:
+        resource["arc_node_resource_ids"] = nodes_by_cluster.get(
+            str(resource["id"]).casefold(),
+            [],
+        )
     now = datetime.now(UTC)
     completed_at = now.replace(second=0, microsecond=0)
     clusters: list[dict[str, Any]] = []
@@ -404,6 +457,14 @@ def _collect_insights(
     lease: CollectorLease,
 ) -> None:
     cluster_ids = [str(resource["id"]) for resource in resources]
+    resource_id_to_cluster: dict[str, str] = {}
+    for resource in resources:
+        cluster_id = str(resource["id"])
+        resource_id_to_cluster[cluster_id.casefold()] = cluster_id
+        for node_id in resource.get("arc_node_resource_ids") or []:
+            if isinstance(node_id, str):
+                resource_id_to_cluster[node_id.casefold()] = cluster_id
+    query_resource_ids = list(resource_id_to_cluster)
     events_by_cluster: dict[str, list[dict[str, Any]]] = {
         cluster_id.casefold(): [] for cluster_id in cluster_ids
     }
@@ -414,7 +475,11 @@ def _collect_insights(
         for workspace in config.log_analytics_workspaces:
             lease.ensure_owned()
             try:
-                rows = query_insights_events(client, workspace.workspace_id, cluster_ids)
+                rows = query_insights_events(
+                    client,
+                    workspace.workspace_id,
+                    query_resource_ids,
+                )
                 successful_workspaces += 1
             except (AzureError, InsightsQueryError) as error:
                 error_code = getattr(error, "code", None) or error.__class__.__name__
@@ -428,7 +493,11 @@ def _collect_insights(
             for row in rows:
                 resource_id = row.get("_ResourceId")
                 if isinstance(resource_id, str):
-                    events_by_cluster.setdefault(resource_id.casefold(), []).append(row)
+                    cluster_id = resource_id_to_cluster.get(resource_id.casefold())
+                    if cluster_id:
+                        events_by_cluster.setdefault(cluster_id.casefold(), []).append(
+                            {**row, "_ResourceId": cluster_id}
+                        )
     finally:
         client.close()
 
