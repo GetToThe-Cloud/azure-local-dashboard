@@ -267,6 +267,7 @@ def summarize_cluster(
         "vm_count": None,
         "total_storage_bytes": None,
         "used_storage_bytes": None,
+        "storage_used_percent": None,
         "active_errors": None,
         "active_warnings": None,
         "current_version": None,

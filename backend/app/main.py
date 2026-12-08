@@ -42,9 +42,6 @@ ROLES = {"Platform Admin", "Operations Admin", "Operator", "Viewer"}
 MAX_LOGIN_ATTEMPTS_PER_MINUTE = 10
 MAX_FAILED_PASSWORDS = 5
 LOCKOUT_DURATION = timedelta(minutes=15)
-STALE_AFTER = timedelta(minutes=15)
-
-
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -103,6 +100,14 @@ def create_app(
     app.state.settings = config
     app.state.repository = state_repository
     app.state.monitoring_store = monitoring_store
+
+    @app.middleware("http")
+    async def add_correlation_id(request: Request, call_next: Any) -> Response:
+        correlation_id = uuid.uuid4().hex
+        request.state.correlation_id = correlation_id
+        response = await call_next(request)
+        response.headers["X-Correlation-ID"] = correlation_id
+        return response
 
     @app.get("/api/healthz")
     def healthz() -> dict[str, str]:
@@ -363,9 +368,27 @@ def create_app(
             clusters = [
                 item
                 for item in clusters
-                if cluster_monitoring_state(item) == health.casefold()
+                if (
+                    cluster_monitoring_state(item, config.collector_interval_minutes)
+                    == health.casefold()
+                )
                 or item.get("health_status", "unknown").casefold() == health.casefold()
             ]
+        clusters = [with_storage_metrics(item) for item in clusters]
+        total_storage_bytes = sum_nullable(item.get("total_storage_bytes") for item in clusters)
+        used_storage_bytes = sum_nullable(item.get("used_storage_bytes") for item in clusters)
+        storage_used_percent = storage_percent(used_storage_bytes, total_storage_bytes)
+        known_update_states = [
+            item.get("update_status")
+            for item in clusters
+            if item.get("update_status") in {"available", "up_to_date"}
+        ]
+        uptimes = [
+            node["uptime_seconds"]
+            for item in clusters
+            for node in item.get("nodes") or []
+            if isinstance(node.get("uptime_seconds"), (int, float))
+        ]
         health_counts = {
             status: sum(
                 item.get("health_status", "unknown").casefold() == status for item in clusters
@@ -375,6 +398,7 @@ def create_app(
         return {
             "generated_at": summary.get("generated_at"),
             "last_successful_collection": summary.get("last_successful_collection"),
+            "collection_interval_minutes": config.collector_interval_minutes,
             "collection_failures": [
                 failure
                 for failure in summary.get("collection_failures", [])
@@ -382,14 +406,25 @@ def create_app(
             ],
             "total_clusters": len(clusters),
             "health_counts": health_counts,
-            "stale_clusters": sum(cluster_monitoring_state(item) == "stale" for item in clusters),
+            "stale_clusters": sum(
+                cluster_monitoring_state(item, config.collector_interval_minutes)
+                == "stale"
+                for item in clusters
+            ),
             "total_vms": sum_nullable(item.get("vm_count") for item in clusters),
             "running_vms": sum_nullable(item.get("running_vm_count") for item in clusters),
             "stopped_vms": sum_nullable(item.get("stopped_vm_count") for item in clusters),
-            "total_storage_bytes": sum_nullable(
-                item.get("total_storage_bytes") for item in clusters
+            "total_storage_bytes": total_storage_bytes,
+            "used_storage_bytes": used_storage_bytes,
+            "storage_used_percent": storage_used_percent,
+            "active_errors": sum_nullable(item.get("active_errors") for item in clusters),
+            "active_warnings": sum_nullable(item.get("active_warnings") for item in clusters),
+            "updates_available": (
+                sum(state == "available" for state in known_update_states)
+                if known_update_states
+                else None
             ),
-            "used_storage_bytes": sum_nullable(item.get("used_storage_bytes") for item in clusters),
+            "average_uptime_seconds": sum(uptimes) / len(uptimes) if uptimes else None,
             "clusters": clusters,
         }
 
@@ -403,7 +438,7 @@ def create_app(
                 str(item.get("id", "")).casefold() == cluster_id.casefold()
                 and can_access_cluster(user, cluster_id)
             ):
-                return item
+                return with_storage_metrics(item)
         raise HTTPException(status_code=404, detail="Cluster not found")
 
     @app.get("/api/history")
@@ -776,20 +811,52 @@ def can_access_cluster(user: dict[str, Any], cluster_id: str) -> bool:
     )
 
 
-def cluster_monitoring_state(cluster: dict[str, Any]) -> str:
+def cluster_monitoring_state(
+    cluster: dict[str, Any],
+    collection_interval_minutes: int,
+) -> str:
     collected = cluster.get("last_collected_at")
     if not collected:
         return "stale"
     try:
-        return "stale" if utc_now() - parse_datetime(collected) > STALE_AFTER else "current"
+        stale_after = timedelta(minutes=2 * collection_interval_minutes)
+        return "stale" if utc_now() - parse_datetime(collected) > stale_after else "current"
     except (ValueError, TypeError):
         return "stale"
+
+
+def storage_percent(used: Any, total: Any) -> float | None:
+    if not isinstance(used, (int, float)) or not isinstance(total, (int, float)) or total <= 0:
+        return None
+    return round(used / total * 100, 1)
+
+
+def with_storage_metrics(cluster: dict[str, Any]) -> dict[str, Any]:
+    volumes = cluster.get("volumes")
+    return {
+        **cluster,
+        "storage_used_percent": storage_percent(
+            cluster.get("used_storage_bytes"),
+            cluster.get("total_storage_bytes"),
+        ),
+        "volumes": [
+            {
+                **volume,
+                "used_percent": storage_percent(
+                    volume.get("used_bytes"),
+                    volume.get("total_bytes"),
+                ),
+            }
+            for volume in volumes
+            if isinstance(volume, dict)
+        ] if isinstance(volumes, list) else [],
+    }
 
 
 def sum_nullable(values: Any) -> int | float | None:
     items = list(values)
     if not items:
-        return 0
+        return None
     if any(type(value) not in (int, float) for value in items):
         return None
     return sum(items)

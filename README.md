@@ -14,7 +14,10 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - Optional Azure Local Insights queries against explicitly configured Log Analytics workspaces. When Insights and its DCR are already enabled, documented events provide node snapshots, aggregate VM states, volume capacity, cluster health counts, and cluster CPU/memory snapshots.
 - Zstandard-compressed Parquet metric files in date- and cluster-hash-partitioned Blob paths, incremental checkpoints, idempotent batch writes, and a renewable Blob lease to prevent overlapping collectors.
 - Summary JSON for dashboard loading, a DuckDB-backed, cluster-authorized history endpoint, and a 365-day maximum query range.
-- Responsive dark/light dashboard, separate health and update indicators, filtering, cluster details, dimension-aware metric history, and node/volume/VM-state snapshots when Insights is configured.
+- English-language, dark-default responsive dashboard with a persistent light/dark switch, URL-backed filters and time range, search, six API-backed KPIs, cluster tiles, freshness indicators, and accessible loading/empty/error states.
+- Cluster detail pages with URL-backed tabs, supported Azure Monitor metric history, and node, volume, and aggregate VM-state snapshots when Insights is configured.
+- Platform Admin user, audit, and collector-status views; documentation navigation renders repository Markdown.
+- Unsupported event history, per-VM inventory, storage history, and update information remain visibly unavailable instead of being simulated.
 - Scale-to-zero Container App, scheduled Container Apps Job, managed identity, storage lifecycle policy, Docker build, Bicep, deployment script, CI scanning, and OIDC deployment workflow.
 
 ## Important capability boundaries
@@ -23,7 +26,7 @@ These features are **not implemented yet** and must not be interpreted as collec
 
 - Per-VM inventory, individual VM power/provisioning/health details, full health-fault/event history, historical Insights snapshots, update availability, installed-update history, and update progress.
 - A monitoring configuration UI and historical backfill workflow. Log Analytics workspace IDs and resource IDs must currently be provided during deployment; the app does not enable Insights, install agents, or create DCRs.
-- User-management and cluster-configuration screens. User administration is available through restricted API endpoints; there is no finished admin portal.
+- Cluster-configuration screens. User management, audit, and collector-status screens are limited to Platform Admin; their API authorization remains the enforcement boundary.
 - Password-reset email delivery. A Platform Admin issues a short-lived reset token and must share it through a verified secure channel.
 - Microsoft Entra ID authentication/account linking. A provider interface is present, but only local password authentication is implemented.
 - Private endpoints/VNet integration, Key Vault integration, automated rollback, and real-Azure integration tests.
@@ -38,6 +41,7 @@ Requirements: Python 3.12+, Node.js 22+, npm.
 python3 -m venv .venv
 .venv/bin/python -m pip install -e 'backend[dev]'
 export BOOTSTRAP_ADMIN_TOKEN='local-only-change-this-token'
+export PUBLIC_ORIGIN='http://127.0.0.1:5173'
 .venv/bin/uvicorn app.main:app --app-dir backend --reload --port 8000
 ```
 
@@ -58,8 +62,15 @@ To run a real collector locally, authenticate with `az login`, set `AZURE_SUBSCR
 ```bash
 .venv/bin/ruff check backend
 .venv/bin/pytest backend/tests
-cd frontend && npm run lint && npm run build
+cd frontend && npm test && npm run test:production-bundle && npm run lint
 cd .. && az bicep build --file infra/main.bicep --stdout > /dev/null
+```
+
+The Playwright suite is opt-in and uses an already running API/frontend plus an authorized account; it does not inject monitoring fixtures:
+
+```bash
+cd frontend
+OPS_E2E_BASE_URL=http://127.0.0.1:5173 OPS_E2E_EMAIL='<authorized-email>' OPS_E2E_PASSWORD='<authorized-password>' npm run test:e2e
 ```
 
 See [DEPLOYMENT.md](DEPLOYMENT.md) for Azure setup and [SECURITY.md](SECURITY.md) for the threat boundaries and required review before production use.

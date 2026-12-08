@@ -9,11 +9,16 @@ All notable changes are documented here. This project follows Semantic Versionin
 - Collection of the documented Azure Local metric catalog across node, drive, network, VHD, VM, and volume dimensions, intersected with live metric definitions.
 - Optional, workspace-scoped Azure Local Insights collection for documented node, VM-state, volume, and cluster event snapshots.
 - Dashboard node/volume/aggregate-VM views and dimension-aware metric series/history.
+- English-language responsive dashboard shell with role-gated administration, URL-backed navigation and time range, API-backed KPIs, cluster tiles, data-freshness indicators, and a persistent light/dark switch.
+- Honest unavailable/empty states for event history, individual VM inventory, update history, and storage trends not provided by the API.
+- Component tests, a production bundle fixture sentinel, and opt-in Playwright navigation tests against an authenticated live API.
 
 ### Changed
 
 - Cluster-level metric summaries no longer select arbitrary node/VM dimension values.
 - Dashboard collection failures are filtered by cluster authorization.
+- Dashboard exposes storage, error/warning, update, uptime, and collection-interval aggregates from collected API data; staleness uses twice the configured interval.
+- API errors include a correlation ID for troubleshooting.
 - Deployment supports optional Log Analytics workspaces with workspace-scoped Log Analytics Reader role assignments.
 
 ## [0.1.0] - 2026-12-08

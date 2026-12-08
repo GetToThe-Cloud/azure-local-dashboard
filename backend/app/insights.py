@@ -322,12 +322,22 @@ def _volumes(value: Any) -> list[dict[str, Any]]:
                 "health_status": _health(volume.get("m_StatusCategory")),
                 "total_bytes": _integer(volume.get("m_Size")),
                 "used_bytes": _integer(volume.get("m_SizeUsed")),
+                "used_percent": _percent(
+                    _integer(volume.get("m_SizeUsed")),
+                    _integer(volume.get("m_Size")),
+                ),
                 "iops": _number(volume.get("m_TotalIops")),
                 "throughput_bytes_per_second": _number(volume.get("m_TotalThroughput")),
                 "average_latency_seconds": _number(volume.get("m_AverageLatency")),
             }
         )
     return volumes
+
+
+def _percent(used: int | None, total: int | None) -> float | None:
+    if used is None or total is None or total <= 0:
+        return None
+    return round(used / total * 100, 1)
 
 
 def _vm_counts(event: dict[str, Any]) -> dict[str, Any] | None:
