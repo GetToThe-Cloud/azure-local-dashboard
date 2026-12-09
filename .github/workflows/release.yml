@@ -63,33 +63,35 @@ jobs:
           PY
       - name: Build ARM deployment template
         uses: azure/cli@v2
-        env:
-          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
         with:
           inlineScript: |
             az bicep install
             az bicep build --file infra/main.bicep --outfile azuredeploy.json
-            python - <<'PY'
-            import json
-            import os
-            from datetime import datetime, timezone
-            from pathlib import Path
-
-            version = os.environ["RELEASE_VERSION"]
-            path = Path("azuredeploy.json")
-            template = json.loads(path.read_text(encoding="utf-8"))
-            defaults = {
-                "applicationImage": f"ghcr.io/getto-the-cloud/azure-local-dashboard:{version}",
-                "appVersion": version,
-                "gitSha": os.environ["GITHUB_SHA"],
-                "buildTimestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Pin deployment template to this release
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const version = process.env.RELEASE_VERSION;
+          const template = JSON.parse(fs.readFileSync('azuredeploy.json', 'utf8'));
+          const defaults = {
+            applicationImage: `ghcr.io/getto-the-cloud/azure-local-dashboard:${version}`,
+            appVersion: version,
+            gitSha: process.env.GITHUB_SHA,
+            buildTimestamp: new Date().toISOString(),
+          };
+          for (const [name, value] of Object.entries(defaults)) {
+            if (!template.parameters?.[name]) {
+              throw new Error(`Compiled ARM template is missing parameter ${name}.`);
             }
-            for name, value in defaults.items():
-                if name not in template.get("parameters", {}):
-                    raise SystemExit(f"Compiled ARM template is missing parameter {name}.")
-                template["parameters"][name]["defaultValue"] = value
-            path.write_text(json.dumps(template, indent=2) + "\n", encoding="utf-8")
-            PY
+            template.parameters[name].defaultValue = value;
+          }
+          fs.writeFileSync('azuredeploy-pinned.json', `${JSON.stringify(template, null, 2)}\n`);
+          NODE
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -108,10 +110,10 @@ jobs:
           RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
         run: |
           if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_VERSION" azuredeploy.json --clobber
+            gh release upload "$RELEASE_VERSION" azuredeploy-pinned.json --clobber
           else
             gh release create "$RELEASE_VERSION" \
               --title "Release $RELEASE_VERSION" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
-              azuredeploy.json
+              azuredeploy-pinned.json
           fi
