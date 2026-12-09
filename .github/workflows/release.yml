@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate release version and prepare release notes
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              raise SystemExit("Release tags must be the exact SemVer version from CHANGELOG.md (for example 0.5.0).")
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          headings = list(re.finditer(r"^## \[(\d+\.\d+\.\d+)\](?:\s+-\s+.*)?$", changelog, re.MULTILINE))
+          if not headings or headings[0].group(1) != version:
+              current = headings[0].group(1) if headings else "none"
+              raise SystemExit(f"Tag {version} must match the newest released CHANGELOG.md version ({current}).")
+
+          frontend_version = json.loads(Path("frontend/package.json").read_text(encoding="utf-8"))["version"]
+          backend_version = tomllib.loads(Path("backend/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          if frontend_version != version or backend_version != version:
+              raise SystemExit(
+                  "Release version must also match frontend/package.json and backend/pyproject.toml."
+              )
+
+          start = headings[0].end()
+          next_heading = re.search(r"^## \[", changelog[start:], re.MULTILINE)
+          end = start + next_heading.start() if next_heading else len(changelog)
+          notes = changelog[start:end].strip()
+          if not notes:
+              raise SystemExit("The matching CHANGELOG.md release section must contain release notes.")
+
+          Path(os.environ["RUNNER_TEMP"], "release-notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
+      - name: Build ARM deployment template
+        uses: azure/cli@v2
+        with:
+          inlineScript: |
+            az bicep install
+            az bicep build --file infra/main.bicep --outfile azuredeploy.json
+      - name: Pin deployment template to this release
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          path = Path("azuredeploy.json")
+          template = json.loads(path.read_text(encoding="utf-8"))
+          defaults = {
+              "applicationImage": f"ghcr.io/getto-the-cloud/azure-local-dashboard:{version}",
+              "appVersion": version,
+              "gitSha": os.environ["GITHUB_SHA"],
+              "buildTimestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+          }
+          for name, value in defaults.items():
+              if name not in template.get("parameters", {}):
+                  raise SystemExit(f"Compiled ARM template is missing parameter {name}.")
+              template["parameters"][name]["defaultValue"] = value
+          path.write_text(json.dumps(template, indent=2) + "\n", encoding="utf-8")
+          PY
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish public-ready container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/getto-the-cloud/azure-local-dashboard:${{ github.ref_name }}
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_VERSION" azuredeploy.json --clobber
+          else
+            gh release create "$RELEASE_VERSION" \
+              --title "Release $RELEASE_VERSION" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              azuredeploy.json
+          fi
