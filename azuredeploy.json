@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "2018806428496537529"
+      "templateHash": "16764192796445641666"
     }
   },
   "parameters": {
@@ -123,14 +123,16 @@
     "metricsContainerName": "metrics",
     "summariesContainerName": "summaries",
     "blobContributorRoleId": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
-    "tableContributorRoleId": "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3"
+    "tableContributorRoleId": "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3",
+    "acrResourceName": "[if(empty(parameters('registryName')), 'acrdummy', parameters('registryName'))]",
+    "collectorJobName": "[format('collector-{0}', uniqueString(parameters('appName'), resourceGroup().id))]"
   },
   "resources": [
     {
       "condition": "[not(empty(parameters('registryName')))]",
       "type": "Microsoft.ContainerRegistry/registries",
       "apiVersion": "2023-07-01",
-      "name": "[parameters('registryName')]",
+      "name": "[variables('acrResourceName')]",
       "location": "[parameters('location')]",
       "sku": {
         "name": "Basic"
@@ -369,7 +371,7 @@
             "transport": "auto",
             "allowInsecure": false
           },
-          "registries": "[if(empty(parameters('registryName')), createArray(), createArray(createObject('server', reference(resourceId('Microsoft.ContainerRegistry/registries', parameters('registryName')), '2023-07-01').loginServer, 'identity', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))))))]",
+          "registries": "[if(empty(parameters('registryName')), createArray(), createArray(createObject('server', format('{0}.azurecr.io', variables('acrResourceName')), 'identity', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))))))]",
           "secrets": "[if(empty(parameters('bootstrapAdminToken')), createArray(), createArray(createObject('name', 'bootstrap-admin-token', 'value', parameters('bootstrapAdminToken'))))]"
         },
         "template": {
@@ -410,7 +412,6 @@
         "logAnalyticsRoles",
         "[resourceId('Microsoft.App/managedEnvironments', parameters('environmentName'))]",
         "readerRoles",
-        "[resourceId('Microsoft.ContainerRegistry/registries', parameters('registryName'))]",
         "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]",
         "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), variables('tableContributorRoleId')))]"
       ]
@@ -419,7 +420,7 @@
       "condition": "[not(empty(parameters('applicationImage')))]",
       "type": "Microsoft.App/jobs",
       "apiVersion": "2024-03-01",
-      "name": "[format('{0}-collector', parameters('appName'))]",
+      "name": "[variables('collectorJobName')]",
       "location": "[parameters('location')]",
       "identity": {
         "type": "UserAssigned",
@@ -433,7 +434,7 @@
           "triggerType": "Schedule",
           "replicaTimeout": 3600,
           "replicaRetryLimit": 3,
-          "registries": "[if(empty(parameters('registryName')), createArray(), createArray(createObject('server', reference(resourceId('Microsoft.ContainerRegistry/registries', parameters('registryName')), '2023-07-01').loginServer, 'identity', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))))))]",
+          "registries": "[if(empty(parameters('registryName')), createArray(), createArray(createObject('server', format('{0}.azurecr.io', variables('acrResourceName')), 'identity', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))))))]",
           "scheduleTriggerConfig": {
             "cronExpression": "[format('*/{0} * * * *', parameters('collectionIntervalMinutes'))]",
             "parallelism": 1,
@@ -518,7 +519,6 @@
         "logAnalyticsRoles",
         "[resourceId('Microsoft.App/managedEnvironments', parameters('environmentName'))]",
         "readerRoles",
-        "[resourceId('Microsoft.ContainerRegistry/registries', parameters('registryName'))]",
         "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]",
         "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), variables('tableContributorRoleId')))]"
       ]
@@ -579,7 +579,7 @@
       },
       "dependsOn": [
         "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName')))]",
-        "[resourceId('Microsoft.ContainerRegistry/registries', parameters('registryName'))]"
+        "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrResourceName'))]"
       ]
     },
     {
@@ -705,7 +705,7 @@
   "outputs": {
     "registryLoginServer": {
       "type": "string",
-      "value": "[if(empty(parameters('registryName')), '', reference(resourceId('Microsoft.ContainerRegistry/registries', parameters('registryName')), '2023-07-01').loginServer)]"
+      "value": "[if(empty(parameters('registryName')), '', format('{0}.azurecr.io', variables('acrResourceName')))]"
     },
     "storageBlobEndpoint": {
       "type": "string",
@@ -725,7 +725,7 @@
     },
     "collectorJobName": {
       "type": "string",
-      "value": "[if(empty(parameters('applicationImage')), '', format('{0}-collector', parameters('appName')))]"
+      "value": "[if(empty(parameters('applicationImage')), '', variables('collectorJobName'))]"
     }
   }
 }

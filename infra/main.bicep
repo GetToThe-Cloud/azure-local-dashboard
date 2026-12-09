@@ -54,6 +54,9 @@ var metricsContainerName = 'metrics'
 var summariesContainerName = 'summaries'
 var blobContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
 var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
+// ARM still evaluates dependency resource IDs for conditional resources.
+var acrResourceName = empty(registryName) ? 'acrdummy' : registryName
+var collectorJobName = 'collector-${uniqueString(appName, resourceGroup().id)}'
 var baseEnv = [
   {
     name: 'APP_ENV'
@@ -113,7 +116,7 @@ var appEnv = concat(baseEnv, empty(bootstrapAdminToken) ? [] : [
 var collectorEnv = baseEnv
 
 resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = if (!empty(registryName)) {
-  name: registryName
+  name: acrResourceName
   location: location
   sku: {
     name: 'Basic'
@@ -348,7 +351,7 @@ resource dashboard 'Microsoft.App/containerApps@2024-03-01' = if (!empty(applica
       }
       registries: empty(registryName) ? [] : [
         {
-          server: registry!.properties.loginServer
+          server: '${acrResourceName}.azurecr.io'
           identity: appIdentity.id
         }
       ]
@@ -400,7 +403,7 @@ resource dashboard 'Microsoft.App/containerApps@2024-03-01' = if (!empty(applica
 }
 
 resource collectorJob 'Microsoft.App/jobs@2024-03-01' = if (!empty(applicationImage)) {
-  name: '${appName}-collector'
+  name: collectorJobName
   location: location
   identity: {
     type: 'UserAssigned'
@@ -416,7 +419,7 @@ resource collectorJob 'Microsoft.App/jobs@2024-03-01' = if (!empty(applicationIm
       replicaRetryLimit: 3
       registries: empty(registryName) ? [] : [
         {
-          server: registry!.properties.loginServer
+          server: '${acrResourceName}.azurecr.io'
           identity: appIdentity.id
         }
       ]
@@ -457,7 +460,7 @@ resource collectorJob 'Microsoft.App/jobs@2024-03-01' = if (!empty(applicationIm
   }
 }
 
-output registryLoginServer string = empty(registryName) ? '' : registry!.properties.loginServer
+output registryLoginServer string = empty(registryName) ? '' : '${acrResourceName}.azurecr.io'
 output storageBlobEndpoint string = storage.properties.primaryEndpoints.blob
 output storageTableEndpoint string = storage.properties.primaryEndpoints.table
 output identityPrincipalId string = appIdentity.properties.principalId
