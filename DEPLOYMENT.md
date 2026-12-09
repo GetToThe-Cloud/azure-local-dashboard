@@ -79,14 +79,14 @@ CI runs the frontend build/linter/audit, backend tests/linter/dependency audit, 
 
 ## Deploy a published release with the Azure button
 
-The README's **Deploy to Azure** button opens `azuredeploy.json` from the latest GitHub release. The Release workflow runs when a version tag is pushed. The tag must exactly match the newest released SemVer heading in `CHANGELOG.md` (without a `v` prefix), and that version must also match `frontend/package.json` and `backend/pyproject.toml`. For example:
+The README's **Deploy to Azure** button loads the version-pinned `azuredeploy.json` from `raw.githubusercontent.com/GetToThe-Cloud/azure-local-dashboard/main/azuredeploy.json`. This endpoint provides the CORS header required by the Azure portal; GitHub release-asset download URLs do not. The Release workflow updates the file on `main` after publishing the latest release and also attaches the same template to the GitHub release. The workflow runs when a version tag is pushed. The tag must exactly match the newest released SemVer heading in `CHANGELOG.md` (without a `v` prefix), and that version must also match `frontend/package.json` and `backend/pyproject.toml`. For example:
 
 ```bash
 git tag 0.5.0
 git push origin 0.5.0
 ```
 
-The workflow builds and pushes `ghcr.io/buzzict/azure-local-dashboard:<version>`, compiles the Bicep template, pins its image and version metadata to that release, and creates a GitHub release with the matching changelog notes and `azuredeploy.json` attached. Because the image is in a personal GHCR namespace, create a classic personal access token with only the `write:packages` scope and add it as the repository Actions secret `GHCR_TOKEN`. The workflow uses `GITHUB_TOKEN` separately to publish the GitHub release; no Azure credentials are needed to publish a release.
+The workflow builds and pushes `ghcr.io/buzzict/azure-local-dashboard:<version>`, compiles the Bicep template, pins its image and version metadata to that release, creates a GitHub release with the matching changelog notes and `azuredeploy.json` attached, and synchronizes the pinned template to the CORS-enabled `main` URL used by the button. Because the image is in a personal GHCR namespace, create a classic personal access token with only the `write:packages` scope and add it as the repository Actions secret `GHCR_TOKEN`. The workflow uses `GITHUB_TOKEN` separately to publish the GitHub release and update the generated template on `main`; no Azure credentials are needed to publish a release.
 
 After the first image is published, make the `azure-local-dashboard` GHCR package public in its package settings. The `GHCR_TOKEN` secret is used to publish subsequent versions. GitHub release assets inherit the repository's visibility; to let anyone use the button, the repository itself must be public as well. A public package alone does not make a release asset public.
 
