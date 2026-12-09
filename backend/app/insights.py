@@ -63,7 +63,12 @@ def query_insights_events(
             raise InsightsQueryError(f"Log Analytics returned a partial result: {code}")
 
         for table in response.tables:
-            columns = [column.name for column in table.columns]
+            columns = [
+                column if isinstance(column, str) else getattr(column, "name", None)
+                for column in table.columns
+            ]
+            if any(not isinstance(column, str) for column in columns):
+                raise InsightsQueryError("Log Analytics returned an invalid table schema")
             records.extend(dict(zip(columns, row, strict=True)) for row in table.rows)
     return records
 

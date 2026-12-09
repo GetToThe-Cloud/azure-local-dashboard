@@ -51,7 +51,7 @@ class FakeLogsQueryClient:
         self.closed = True
 
 
-def response_for_rows(rows: list[tuple[Any, ...]]) -> Any:
+def response_for_rows(rows: list[tuple[Any, ...]], *, string_columns: bool = False) -> Any:
     columns = [
         "_ResourceId",
         "EventID",
@@ -71,7 +71,11 @@ def response_for_rows(rows: list[tuple[Any, ...]]) -> Any:
         status=LogsQueryStatus.SUCCESS,
         tables=[
             SimpleNamespace(
-                columns=[SimpleNamespace(name=name) for name in columns],
+                columns=(
+                    columns
+                    if string_columns
+                    else [SimpleNamespace(name=name) for name in columns]
+                ),
                 rows=rows,
             )
         ],
@@ -124,6 +128,26 @@ def test_query_health_events_uses_exact_resources_and_bounded_severity() -> None
     assert "'Warning'" not in query
     assert resource_id in query
     assert client.queries[0]["timespan"] == end - start
+
+
+def test_query_health_events_accepts_string_column_names_from_logs_sdk() -> None:
+    resource_id = "/subscriptions/one/resourceGroups/rg/clusters/visible"
+    client = FakeLogsQueryClient(
+        [response_for_rows([make_event_row(resource_id)], string_columns=True)]
+    )
+
+    records = query_health_events(
+        client,
+        "workspace",
+        [resource_id],
+        datetime.now(UTC) - timedelta(hours=1),
+        datetime.now(UTC),
+        100,
+    )
+
+    assert len(records) == 1
+    assert records[0]["_ResourceId"] == resource_id
+    assert records[0]["EventID"] == 1234
 
 
 def test_query_health_events_batches_cluster_resource_ids() -> None:
