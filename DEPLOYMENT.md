@@ -90,7 +90,71 @@ The workflow builds and pushes `ghcr.io/buzzict/azure-local-dashboard:<version>`
 
 After the first image is published, make the `azure-local-dashboard` GHCR package public in its package settings. The `GHCR_TOKEN` secret is used to publish subsequent versions. GitHub release assets inherit the repository's visibility; to let anyone use the button, the repository itself must be public as well. A public package alone does not make a release asset public.
 
-In the Azure portal, choose the subscription and resource group for the deployment. The template supplies defaults for resource names and release metadata. Enter `monitoringSubscriptionIds` as an array of subscription GUIDs; those scopes receive Reader assignments for the app's managed identity. Enter a one-time `bootstrapAdminToken` to enable initial administrator creation after deployment. Optionally enter `logAnalyticsWorkspaces` as a JSON array of `{ "workspace_id": "<workspace GUID>", "resource_id": "<workspace ARM resource ID>" }` objects for Insights, and `containerAppsLogAnalyticsWorkspaceResourceId` for Container Apps diagnostics. The deploying identity must have permission to create the resources and assign roles at every configured subscription/workspace scope. Once the app is available, use the bootstrap token to create the first administrator, then redeploy the template with `bootstrapAdminToken` empty to remove the secret from Container Apps.
+This deployment path uses the public GHCR release image. **Leave `registryName` empty** to avoid creating an unnecessary Azure Container Registry. The template supplies defaults for release metadata and most resource names; ARM expressions may appear literally in the portal form, but are evaluated by Azure during deployment.
+
+### 1. Choose the deployment scope
+
+Open the **Deploy to Azure** button in the README. In the Azure portal:
+
+1. Select the subscription that will contain the dashboard, storage account, and Container Apps environment.
+2. Select an existing resource group or create one.
+3. Choose a region that supports Azure Container Apps and the resources in this template.
+
+The deployment identity must be allowed to create the resources and assign the required roles. It also needs permission to assign Reader at each monitored subscription and Log Analytics workspace scope you configure.
+
+### 2. Review the template parameters
+
+Keep the release image and version fields at their supplied defaults. Configure the other fields as follows:
+
+| Parameter | What to enter |
+|---|---|
+| `appName` | Keep the generated default. The portal may show an ARM expression such as `[format(...)]`; do not replace it with that expression as a literal name. |
+| `registryName` | Leave empty for the public GHCR release image. A non-empty value creates a Basic ACR in the deployment resource group and configures managed-identity image pulls. Only set it when you intend to use that registry. |
+| `storageAccountName` | Keep the generated default. If replacing it, use a globally unique name of 3–24 lowercase letters or digits. |
+| `environmentName` | Keep the generated default. |
+| `applicationImage`, `appVersion`, `gitSha`, `buildTimestamp` | Keep the pinned release values. |
+| `monitoringSubscriptionIds` | Enter a JSON array of subscription GUIDs containing the Azure Local clusters to monitor, for example `["<subscription-guid>"]`. Do not enter a bare GUID or a comma-separated string. The app identity receives Reader at these subscription scopes. |
+| `logAnalyticsWorkspaces` | Enter `[]` if you are not configuring Azure Local Insights. Otherwise enter a JSON array of objects containing both `workspace_id` (workspace GUID) and `resource_id` (full workspace ARM ID), as shown below. The property names, including the underscore, must match exactly. |
+| `containerAppsLogAnalyticsWorkspaceResourceId` | Leave empty to disable Container Apps diagnostic settings. To enable them, enter the full Log Analytics workspace ARM ID as a plain string—not a GUID and not an array. This setting is separate from `logAnalyticsWorkspaces`. |
+| `collectionIntervalMinutes` | Keep the default `5` unless you have a reason to change it. |
+| `updateCollectionIntervalHours` | Keep the default `6` unless you have a reason to change it. |
+| `retentionDays` | Keep the default `365` or select a value from `30` to `3650`. |
+| `bootstrapAdminToken` | Enter a long, random one-time secret. Keep it private; you will need it once to create the first administrator. |
+| `location` | Keep the resource group's location unless you intentionally need another supported region. |
+
+Example `logAnalyticsWorkspaces` value for one Insights workspace:
+
+```json
+[
+  {
+    "workspace_id": "<workspace-guid>",
+    "resource_id": "/subscriptions/<workspace-subscription-guid>/resourceGroups/<workspace-resource-group>/providers/Microsoft.OperationalInsights/workspaces/<workspace-name>"
+  }
+]
+```
+
+Use the full ARM resource ID for `containerAppsLogAnalyticsWorkspaceResourceId` too if you enable Container Apps diagnostics, but enter it there as a single string. Do not put that setting in brackets. If you do not need Insights or Container Apps diagnostics, leave the workspace array as `[]` and the diagnostics field empty.
+
+### 3. Deploy and create the administrator
+
+1. Select **Review + create**, resolve any validation errors, then select **Create**.
+2. Wait for the deployment to finish. Open the dashboard URL from the deployment outputs.
+3. On the **Create administrator** screen, enter the same one-time bootstrap token, email, display name, and a password of at least 12 characters.
+4. After the administrator is created, redeploy the template with the same resource settings and `bootstrapAdminToken` left empty. This removes the bootstrap secret from the Container App. Do not redeploy with the token before finishing initial setup.
+5. Allow up to one collection interval for the scheduled collector's first run, then check the dashboard's collection timestamp and the Container Apps Job execution history.
+
+### Troubleshooting common portal errors
+
+| Error or symptom | Cause and correction |
+|---|---|
+| `monitoringSubscriptionIds` expects an Array but received a String | Use JSON array syntax such as `["<subscription-guid>"]`. |
+| `logAnalyticsWorkspaces[...].resource_id` cannot be evaluated | Each workspace entry must be an object with both `workspace_id` and `resource_id`; an array of workspace IDs or resource-ID strings is not sufficient. Use `[]` if Insights is not configured. |
+| A Container Apps workspace error mentions an invalid `workspaceId` | `containerAppsLogAnalyticsWorkspaceResourceId` takes a full ARM resource ID as a string. A workspace GUID alone or `[]` is not valid; leave it empty to disable diagnostics. |
+| `Microsoft.ContainerRegistry/` is malformed | The template may be an older copy or still contain an empty ACR reference. Close the old portal deployment and reopen the README button to load the updated template. With the public GHCR image, `registryName` should be empty; do not create an ACR merely to work around an outdated template. |
+| `Invalid ContainerAppsJob name` or a job name longer than 32 characters | The portal has an older template that appends `-collector` to the full app name. Reload the current template; it gives the collector job its own short, deterministic name. As a temporary workaround with the old template, set `appName` to 22 characters or fewer so the added suffix stays within Azure's 32-character limit. Avoid changing names if a previous attempt already created resources in the same resource group. |
+| `RoleAssignmentUpdateNotPermitted` | An existing role assignment cannot be changed in place to use a different principal, role, or scope. Inspect the failed deployment operation and the existing assignment before deciding whether it is safe to remove and recreate. |
+
+If deployment fails, open the deployment's **Operation details** in the Azure portal and use the first failed resource operation as the diagnostic error. A top-level `DeploymentFailed` message alone does not identify the resource that needs correction.
 
 This public-image deployment omits ACR. The existing `Deploy` GitHub Actions workflow and `deploy.ps1` continue to create/use a private ACR for your own test deployments.
 
