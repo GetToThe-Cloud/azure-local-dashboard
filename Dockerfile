@@ -7,6 +7,7 @@ COPY ARCHITECTURE.md CHANGELOG.md DEPLOYMENT.md /src/
 RUN npm run build
 
 FROM python:3.12-slim AS runtime
+LABEL org.opencontainers.image.source="https://github.com/GetToThe-Cloud/azure-local-dashboard"
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
