@@ -13,7 +13,6 @@ on:
 
 permissions:
   contents: write
-  packages: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -79,7 +78,7 @@ jobs:
           const version = process.env.RELEASE_VERSION;
           const template = JSON.parse(fs.readFileSync('azuredeploy.json', 'utf8'));
           const defaults = {
-            applicationImage: `ghcr.io/getto-the-cloud/azure-local-dashboard:${version}`,
+            applicationImage: `ghcr.io/buzzict/azure-local-dashboard:${version}`,
             appVersion: version,
             gitSha: process.env.GITHUB_SHA,
             buildTimestamp: new Date().toISOString(),
@@ -91,29 +90,38 @@ jobs:
             template.parameters[name].defaultValue = value;
           }
           fs.writeFileSync('azuredeploy-pinned.json', `${JSON.stringify(template, null, 2)}\n`);
+          fs.renameSync('azuredeploy-pinned.json', 'azuredeploy.json');
           NODE
+      - name: Validate GHCR publish token
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          if [[ -z "$GHCR_TOKEN" ]]; then
+            echo "Add a classic personal access token with write:packages scope as the GHCR_TOKEN Actions secret."
+            exit 1
+          fi
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: buzzict
+          password: ${{ secrets.GHCR_TOKEN }}
       - name: Build and publish public-ready container image
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          tags: ghcr.io/getto-the-cloud/azure-local-dashboard:${{ inputs.release_version || github.ref_name }}
+          tags: ghcr.io/buzzict/azure-local-dashboard:${{ inputs.release_version || github.ref_name }}
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
         run: |
           if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_VERSION" azuredeploy-pinned.json --clobber
+            gh release upload "$RELEASE_VERSION" azuredeploy.json --clobber
           else
             gh release create "$RELEASE_VERSION" \
               --title "Release $RELEASE_VERSION" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
-              azuredeploy-pinned.json
+              azuredeploy.json
           fi
