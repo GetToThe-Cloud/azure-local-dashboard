@@ -1,18 +1,18 @@
 targetScope = 'resourceGroup'
 
 @description('Stable, globally unique Container App name.')
-param appName string
+param appName string = 'azure-local-ops-${uniqueString(resourceGroup().id)}'
 
-@description('Globally unique Azure Container Registry name.')
-param registryName string
+@description('Optional Azure Container Registry name. Leave empty to use a public container image.')
+param registryName string = ''
 
 @description('Globally unique lowercase Storage account name.')
-param storageAccountName string
+param storageAccountName string = 'st${uniqueString(resourceGroup().id)}'
 
 @description('Container Apps managed environment name.')
-param environmentName string
+param environmentName string = '${appName}-env'
 
-@description('Container image URI. Leave empty for the infrastructure-only first deployment.')
+@description('Container image URI. Leave empty to deploy infrastructure only.')
 param applicationImage string = ''
 
 @description('Image version and commit metadata.')
@@ -26,8 +26,8 @@ param monitoringSubscriptionIds array = []
 @description('Optional Log Analytics workspaces used by Azure Local Insights, with workspace_id and resource_id properties.')
 param logAnalyticsWorkspaces array = []
 
-@description('ARM resource ID of the approved Log Analytics workspace for Container Apps diagnostics.')
-param containerAppsLogAnalyticsWorkspaceResourceId string
+@description('Optional ARM resource ID of the approved Log Analytics workspace for Container Apps diagnostics. Leave empty to disable diagnostic settings.')
+param containerAppsLogAnalyticsWorkspaceResourceId string = ''
 
 @description('Scheduled collection interval. Azure Local Metrics are sampled on the platform cadence.')
 @minValue(1)
@@ -113,7 +113,7 @@ var appEnv = concat(baseEnv, empty(bootstrapAdminToken) ? [] : [
 ])
 var collectorEnv = baseEnv
 
-resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
+resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = if (!empty(registryName)) {
   name: registryName
   location: location
   sku: {
@@ -259,9 +259,9 @@ resource tableDataRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-resource acrPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(registry.id, appIdentity.id, acrPullRoleId)
-  scope: registry
+resource acrPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(registryName)) {
+  name: guid(registry!.id, appIdentity.id, acrPullRoleId)
+  scope: registry!
   properties: {
     principalId: appIdentity.properties.principalId
     principalType: 'ServicePrincipal'
@@ -307,7 +307,7 @@ resource managedEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   }
 }
 
-resource managedEnvironmentDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+resource managedEnvironmentDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = if (!empty(containerAppsLogAnalyticsWorkspaceResourceId)) {
   name: '${environmentName}-diagnostics'
   scope: managedEnvironment
   properties: {
@@ -346,9 +346,9 @@ resource dashboard 'Microsoft.App/containerApps@2024-03-01' = if (!empty(applica
         transport: 'auto'
         allowInsecure: false
       }
-      registries: [
+      registries: empty(registryName) ? [] : [
         {
-          server: registry.properties.loginServer
+          server: registry!.properties.loginServer
           identity: appIdentity.id
         }
       ]
@@ -414,9 +414,9 @@ resource collectorJob 'Microsoft.App/jobs@2024-03-01' = if (!empty(applicationIm
       triggerType: 'Schedule'
       replicaTimeout: 3600
       replicaRetryLimit: 3
-      registries: [
+      registries: empty(registryName) ? [] : [
         {
-          server: registry.properties.loginServer
+          server: registry!.properties.loginServer
           identity: appIdentity.id
         }
       ]
@@ -457,7 +457,7 @@ resource collectorJob 'Microsoft.App/jobs@2024-03-01' = if (!empty(applicationIm
   }
 }
 
-output registryLoginServer string = registry.properties.loginServer
+output registryLoginServer string = empty(registryName) ? '' : registry!.properties.loginServer
 output storageBlobEndpoint string = storage.properties.primaryEndpoints.blob
 output storageTableEndpoint string = storage.properties.primaryEndpoints.table
 output identityPrincipalId string = appIdentity.properties.principalId

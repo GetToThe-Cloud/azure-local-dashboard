@@ -77,6 +77,23 @@ Add the `BOOTSTRAP_ADMIN_TOKEN` Actions secret only for first-time bootstrap. Ru
 
 CI runs the frontend build/linter/audit, backend tests/linter/dependency audit, Bicep compilation, Docker build, and Trivy high/critical image scan. Deployment builds a commit-tagged image, applies Bicep with OIDC, checks `/api/healthz`, and verifies `/api/version` returns the expected commit.
 
+## Deploy a published release with the Azure button
+
+The README's **Deploy to Azure** button opens `azuredeploy.json` from the latest GitHub release. The Release workflow runs when a version tag is pushed. The tag must exactly match the newest released SemVer heading in `CHANGELOG.md` (without a `v` prefix), and that version must also match `frontend/package.json` and `backend/pyproject.toml`. For example:
+
+```bash
+git tag 0.5.0
+git push origin 0.5.0
+```
+
+The workflow builds and pushes `ghcr.io/getto-the-cloud/azure-local-dashboard:<version>`, compiles the Bicep template, pins its image and version metadata to that release, and creates a GitHub release with the matching changelog notes and `azuredeploy.json` attached. It uses the repository's `GITHUB_TOKEN`; no Azure credentials or GitHub package secrets are needed to publish a release.
+
+After the first image is published, make the `azure-local-dashboard` GHCR package public in its package settings. The workflow can continue to publish subsequent versions using `GITHUB_TOKEN`. GitHub release assets inherit the repository's visibility; to let anyone use the button, the repository itself must be public as well. A public package alone does not make a release asset public.
+
+In the Azure portal, choose the subscription and resource group for the deployment. The template supplies defaults for resource names and release metadata. Enter `monitoringSubscriptionIds` as an array of subscription GUIDs; those scopes receive Reader assignments for the app's managed identity. Enter a one-time `bootstrapAdminToken` to enable initial administrator creation after deployment. Optionally enter `logAnalyticsWorkspaces` as a JSON array of `{ "workspace_id": "<workspace GUID>", "resource_id": "<workspace ARM resource ID>" }` objects for Insights, and `containerAppsLogAnalyticsWorkspaceResourceId` for Container Apps diagnostics. The deploying identity must have permission to create the resources and assign roles at every configured subscription/workspace scope. Once the app is available, use the bootstrap token to create the first administrator, then redeploy the template with `bootstrapAdminToken` empty to remove the secret from Container Apps.
+
+This public-image deployment omits ACR. The existing `Deploy` GitHub Actions workflow and `deploy.ps1` continue to create/use a private ACR for your own test deployments.
+
 ## Cost model and optimization
 
 There is no defensible universal monthly amount without a region, cluster count, metrics returned, history volume, query rate, and schedule. Estimate in the [Azure Pricing Calculator](https://azure.microsoft.com/pricing/calculator/) using:

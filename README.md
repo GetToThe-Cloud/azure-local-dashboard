@@ -25,6 +25,14 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - Per-VM inventory and update information remain visibly unavailable instead of being simulated.
 - Scale-to-zero Container App, scheduled Container Apps Job, managed identity, storage lifecycle policy, Docker build, Bicep, deployment script, CI scanning, and OIDC deployment workflow.
 
+## Deploy a published release to Azure
+
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fgithub.com%2FGetToThe-Cloud%2Fazure-local-dashboard%2Freleases%2Flatest%2Fdownload%2Fazuredeploy.json)
+
+The button opens the latest GitHub release's ARM template in the Azure portal. Select a subscription and resource group, then provide the monitored subscription IDs and a one-time bootstrap token. Resource names have defaults; Log Analytics workspace settings are optional. The Azure identity deploying the template must be allowed to create resources and assign the required Reader roles at the monitored subscription and workspace scopes.
+
+Release tags are the exact SemVer version at the top of the released sections in `CHANGELOG.md` (for example, `0.5.0`). Push that tag after aligning the frontend and backend package versions; the Release workflow builds the versioned GHCR image, compiles a matching ARM template, and publishes both as a GitHub release. Make the GHCR package public after its first publication. GitHub release assets follow repository visibility, so the repository must also be public for everyone to use the button. The existing **Deploy** workflow remains available for testing your own Azure environment.
+
 ## Important capability boundaries
 
 These features are **not implemented yet** and must not be interpreted as collected or supported:
