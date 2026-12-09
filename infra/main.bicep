@@ -54,7 +54,6 @@ var metricsContainerName = 'metrics'
 var summariesContainerName = 'summaries'
 var blobContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
 var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
-var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 var baseEnv = [
   {
     name: 'APP_ENV'
@@ -259,14 +258,15 @@ resource tableDataRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-resource acrPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(registryName)) {
-  name: guid(registry!.id, appIdentity.id, acrPullRoleId)
-  scope: registry!
-  properties: {
+module acrPullRole './modules/acr-pull-role.bicep' = if (!empty(registryName)) {
+  name: 'acr-pull-${uniqueString(registryName, appName)}'
+  params: {
     principalId: appIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPullRoleId)
+    registryName: registryName
   }
+  dependsOn: [
+    registry!
+  ]
 }
 
 module readerRoles './modules/reader-role.bicep' = [
