@@ -49,6 +49,30 @@ def test_insights_query_is_limited_to_documented_events_and_exact_cluster_ids() 
     assert "TimeGenerated >= ago(2h)" in client.queries[0]
 
 
+def test_insights_query_accepts_string_column_names_from_logs_sdk() -> None:
+    columns = [
+        "TimeGenerated",
+        "EventID",
+        "_ResourceId",
+        "RenderedDescription",
+    ]
+    row = (datetime.now(UTC), 3003, CLUSTER_ID, {"m_totalVmsRunning": 1})
+    client = FakeLogsClient(
+        SimpleNamespace(
+            status=LogsQueryStatus.SUCCESS,
+            tables=[SimpleNamespace(columns=columns, rows=[row])],
+        )
+    )
+
+    records = query_insights_events(
+        client,
+        "00000000-0000-0000-0000-000000000002",
+        [CLUSTER_ID],
+    )
+
+    assert records == [dict(zip(columns, row, strict=True))]
+
+
 def test_insights_queries_are_bounded_for_large_cluster_sets() -> None:
     table = SimpleNamespace(columns=[], rows=[])
     client = FakeLogsClient(
