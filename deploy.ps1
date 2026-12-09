@@ -268,11 +268,27 @@ if ($existingApp) {
     if (-not $fqdn) {
         throw 'Existing Container App has no ingress hostname; refusing to infer bootstrap state.'
     }
-    try {
-        $status = Invoke-RestMethod -Uri "https://$fqdn/api/auth/status" -TimeoutSec 30
+    $status = $null
+    $lastStatusError = $null
+    $statusDeadline = (Get-Date).AddMinutes(5)
+    while ((Get-Date) -lt $statusDeadline) {
+        try {
+            $status = Invoke-RestMethod -Uri "https://$fqdn/api/auth/status" -TimeoutSec 30
+            break
+        }
+        catch {
+            $lastStatusError = $_.Exception.Message
+            if ((Get-Date) -lt $statusDeadline) {
+                Start-Sleep -Seconds 5
+            }
+        }
     }
-    catch {
-        throw 'Existing dashboard bootstrap state could not be verified; refusing to deploy.'
+    if ($null -eq $status) {
+        $message = 'Existing dashboard bootstrap state could not be verified after 5 minutes.'
+        if ($lastStatusError) {
+            $message += " Last request error: $lastStatusError"
+        }
+        throw $message
     }
     if ($null -eq $status.PSObject.Properties['bootstrap_initialized']) {
         throw 'Existing dashboard does not report bootstrap initialization state; update it before continuing.'
