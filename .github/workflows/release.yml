@@ -125,3 +125,68 @@ jobs:
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               azuredeploy.json
           fi
+      - name: Update the CORS-enabled template on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const [owner, repo] = process.env.GITHUB_REPOSITORY.split('/');
+          const releaseVersion = process.env.RELEASE_VERSION;
+          const apiUrl = `https://api.github.com/repos/${owner}/${repo}`;
+          const headers = {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${process.env.GH_TOKEN}`,
+            'X-GitHub-Api-Version': '2022-11-28',
+          };
+
+          (async () => {
+            const latestResponse = await fetch(`${apiUrl}/releases/latest`, { headers });
+            if (!latestResponse.ok) {
+              throw new Error(`Unable to read latest release (${latestResponse.status}): ${await latestResponse.text()}`);
+            }
+            const latestRelease = await latestResponse.json();
+            if (latestRelease.tag_name !== releaseVersion) {
+              console.log(`Leaving main template unchanged; latest release is ${latestRelease.tag_name}.`);
+              return;
+            }
+
+            const path = 'azuredeploy.json';
+            const contentUrl = `${apiUrl}/contents/${path}`;
+            const templateContent = fs.readFileSync(path);
+            const currentResponse = await fetch(`${contentUrl}?ref=main`, { headers });
+            let sha;
+            if (currentResponse.ok) {
+              const current = await currentResponse.json();
+              sha = current.sha;
+              if (Buffer.from(current.content, current.encoding).equals(templateContent)) {
+                console.log(`The CORS-enabled template on main already matches release ${releaseVersion}.`);
+                return;
+              }
+            } else if (currentResponse.status !== 404) {
+              throw new Error(`Unable to read main template (${currentResponse.status}): ${await currentResponse.text()}`);
+            }
+
+            const body = {
+              message: `Update Azure deployment template for ${releaseVersion}`,
+              content: templateContent.toString('base64'),
+              branch: 'main',
+            };
+            if (sha) body.sha = sha;
+
+            const updateResponse = await fetch(contentUrl, {
+              method: 'PUT',
+              headers: { ...headers, 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            });
+            if (!updateResponse.ok) {
+              throw new Error(`Unable to update main template (${updateResponse.status}): ${await updateResponse.text()}`);
+            }
+            const update = await updateResponse.json();
+            console.log(`Updated ${update.content.path} on main at ${update.commit.sha}.`);
+          })().catch((error) => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          NODE
