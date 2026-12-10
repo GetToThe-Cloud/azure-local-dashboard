@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - '*'
   workflow_dispatch:
@@ -23,9 +25,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Validate release version and prepare release notes
+      - name: Select release version
+        id: release
         env:
-          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION_INPUT: ${{ inputs.release_version || '' }}
+        run: |
+          release_version="$RELEASE_VERSION_INPUT"
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/main" ]]; then
+            release_version="$(python - <<'PY'
+          import re
+          from pathlib import Path
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          match = re.search(r"^## \[(\d+\.\d+\.\d+)\](?:\s+-\s+.*)?$", changelog, re.MULTILINE)
+          if not match:
+              raise SystemExit("CHANGELOG.md has no released SemVer section.")
+          print(match.group(1))
+          PY
+            )"
+            if gh release view "$release_version" >/dev/null 2>&1; then
+              echo "Release $release_version already exists; skipping automatic publication."
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            release_version="$GITHUB_REF_NAME"
+          fi
+
+          if [[ -z "$release_version" ]]; then
+            echo "Set release_version when manually dispatching this workflow." >&2
+            exit 1
+          fi
+          echo "version=$release_version" >> "$GITHUB_OUTPUT"
+          echo "should_publish=true" >> "$GITHUB_OUTPUT"
+      - name: Validate release version and prepare release notes
+        if: steps.release.outputs.should_publish == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           python - <<'PY'
           import json
@@ -36,7 +73,7 @@ jobs:
 
           version = os.environ["RELEASE_VERSION"]
           if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-              raise SystemExit("Release tags must be the exact SemVer version from CHANGELOG.md (for example 0.5.0).")
+              raise SystemExit("Release tags must be the exact SemVer version from CHANGELOG.md (for example 0.6.0).")
 
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
           headings = list(re.finditer(r"^## \[(\d+\.\d+\.\d+)\](?:\s+-\s+.*)?$", changelog, re.MULTILINE))
@@ -61,17 +98,20 @@ jobs:
           Path(os.environ["RUNNER_TEMP"], "release-notes.md").write_text(notes + "\n", encoding="utf-8")
           PY
       - name: Build ARM deployment template
+        if: steps.release.outputs.should_publish == 'true'
         uses: azure/cli@v2
         with:
           inlineScript: |
             az bicep install
             az bicep build --file infra/main.bicep --outfile azuredeploy.json
       - uses: actions/setup-node@v4
+        if: steps.release.outputs.should_publish == 'true'
         with:
           node-version: 22
       - name: Pin deployment template to this release
+        if: steps.release.outputs.should_publish == 'true'
         env:
-          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           node <<'NODE'
           const fs = require('node:fs');
@@ -93,6 +133,7 @@ jobs:
           fs.renameSync('azuredeploy-pinned.json', 'azuredeploy.json');
           NODE
       - name: Validate GHCR publish token
+        if: steps.release.outputs.should_publish == 'true'
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
         run: |
@@ -101,34 +142,40 @@ jobs:
             exit 1
           fi
       - uses: docker/setup-buildx-action@v3
+        if: steps.release.outputs.should_publish == 'true'
       - uses: docker/login-action@v3
+        if: steps.release.outputs.should_publish == 'true'
         with:
           registry: ghcr.io
           username: buzzict
           password: ${{ secrets.GHCR_TOKEN }}
       - name: Build and publish public-ready container image
+        if: steps.release.outputs.should_publish == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          tags: ghcr.io/buzzict/azure-local-dashboard:${{ inputs.release_version || github.ref_name }}
+          tags: ghcr.io/buzzict/azure-local-dashboard:${{ steps.release.outputs.version }}
       - name: Publish GitHub release
+        if: steps.release.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
             gh release upload "$RELEASE_VERSION" azuredeploy.json --clobber
           else
             gh release create "$RELEASE_VERSION" \
               --title "Release $RELEASE_VERSION" \
+              --target "$GITHUB_SHA" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               azuredeploy.json
           fi
       - name: Update the CORS-enabled template on main
+        if: steps.release.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           node <<'NODE'
           const fs = require('node:fs');
