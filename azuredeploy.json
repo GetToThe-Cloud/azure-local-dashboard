@@ -39,25 +39,25 @@
     },
     "applicationImage": {
       "type": "string",
-      "defaultValue": "ghcr.io/buzzict/azure-local-dashboard:0.6.4",
+      "defaultValue": "ghcr.io/buzzict/azure-local-dashboard:0.6.5",
       "metadata": {
         "description": "Container image URI. Leave empty to deploy infrastructure only."
       }
     },
     "appVersion": {
       "type": "string",
-      "defaultValue": "0.6.4",
+      "defaultValue": "0.6.5",
       "metadata": {
         "description": "Image version and commit metadata."
       }
     },
     "gitSha": {
       "type": "string",
-      "defaultValue": "ec43fface9e10580f184c946897ac33e4a25f3ce"
+      "defaultValue": "40485de97b96b725b37626a92ce78153c3224d5e"
     },
     "buildTimestamp": {
       "type": "string",
-      "defaultValue": "2026-12-10T10:34:09.621Z"
+      "defaultValue": "2026-12-10T23:47:17.854Z"
     },
     "monitoringSubscriptionIds": {
       "type": "array",
