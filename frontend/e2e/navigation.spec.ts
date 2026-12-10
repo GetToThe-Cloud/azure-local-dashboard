@@ -28,6 +28,16 @@ test.describe('dashboard navigation with live API data', () => {
     await expect(page.getByRole('heading').first()).toBeVisible()
   })
 
+  test('the mobile navigation remains interactive and closes after choosing a route', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.getByRole('button', { name: 'Open navigation menu' }).click()
+
+    await page.getByRole('navigation', { name: 'Hoofdnavigatie' }).getByRole('button', { name: /Clusters/ }).click()
+
+    await expect(page).toHaveURL(/\/clusters(?:\?|$)/)
+    await expect(page.getByRole('button', { name: 'Open navigation menu' })).toHaveAttribute('aria-expanded', 'false')
+  })
+
   test('the errors chart opens the events empty state', async ({ page }) => {
     await page.getByRole('button', { name: /Errors & warnings per day/ }).click()
     await expect(page).toHaveURL(/\/events(?:\?|$)/)
