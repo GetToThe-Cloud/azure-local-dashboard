@@ -169,63 +169,101 @@ def discover_cluster_virtual_machines(
     if not cluster_ids:
         return virtual_machines
 
-    resource_literals = ", ".join(
-        "'" + cluster_id.replace("'", "''") + "'" for cluster_id in cluster_ids
-    )
     request = QueryRequest(
         subscriptions=list(subscriptions),
-        query=f"""
-        Resources
-        | where type contains 'microsoft.azurestackhci/virtualmachineinstances'
+        query="""
+        ExtensibilityResources
+        | where type =~ 'microsoft.azurestackhci/virtualmachineinstances'
         | extend vmResourceId = substring(
             tolower(id),
             0,
             indexof(tolower(id), '/providers/microsoft.azurestackhci/virtualmachineinstances/')
         )
         | extend provisioningState = tostring(properties.provisioningState)
+        | extend customLocationId = tolower(trim_end('/', tostring(extendedLocation.name)))
         | join kind=inner (
             Resources
             | where type =~ 'microsoft.hybridcompute/machines'
-            | where kind =~ 'HCI'
-            | extend clusterId = tolower(tostring(properties.parentClusterResourceId))
-            | where clusterId in~ ({resource_literals})
             | project
                 vmResourceId = tolower(id),
                 vmName = name,
                 vmResourceGroup = resourceGroup,
                 vmLocation = location,
-                clusterId
+                clusterId = tolower(tostring(properties.parentClusterResourceId))
         ) on vmResourceId
-        | project vmResourceId, vmName, vmResourceGroup, vmLocation, provisioningState, clusterId
+        | project id, vmResourceId, vmName, vmResourceGroup, vmLocation, provisioningState,
+            clusterId, customLocationId
         """,
         options=QueryRequestOptions(top=1000),
     )
+    cluster_groups: dict[str, list[str]] = {}
+    for cluster_id in cluster_ids:
+        parts = cluster_id.casefold().strip("/").split("/")
+        if len(parts) >= 4 and parts[0] == "subscriptions" and parts[2] == "resourcegroups":
+            cluster_groups.setdefault("/".join(parts[:4]), []).append(cluster_id.casefold())
+    items: list[dict[str, Any]] = []
     while True:
         result = client.resources(request)
-        for item in result.data:
-            cluster_id = item.get("clusterId")
-            vm_id = item.get("vmResourceId")
-            vm_name = item.get("vmName")
-            if (
-                not isinstance(cluster_id, str)
-                or not isinstance(vm_id, str)
-                or not isinstance(vm_name, str)
-                or cluster_id.casefold() not in virtual_machines
-            ):
-                continue
-            virtual_machines[cluster_id.casefold()].append(
-                {
-                    "id": vm_id,
-                    "name": vm_name,
-                    "resource_group": _optional_string(item.get("vmResourceGroup")),
-                    "location": _optional_string(item.get("vmLocation")),
-                    "provisioning_state": _optional_string(item.get("provisioningState")),
-                }
-            )
+        items.extend(result.data)
         if not result.skip_token:
             break
         request.options.skip_token = result.skip_token
 
+    custom_location_hosts: dict[str, str] = {}
+    if any(not item.get("clusterId") and item.get("customLocationId") for item in items):
+        location_request = QueryRequest(
+            subscriptions=list(subscriptions),
+            query=(
+                "Resources "
+                "| where type =~ 'microsoft.extendedlocation/customlocations' "
+                "| project id, hostResourceId = tostring(properties.hostResourceId)"
+            ),
+            options=QueryRequestOptions(top=1000),
+        )
+        while True:
+            result = client.resources(location_request)
+            for location in result.data:
+                location_id = location.get("id")
+                host_id = location.get("hostResourceId")
+                if isinstance(location_id, str) and isinstance(host_id, str):
+                    custom_location_hosts[location_id.rstrip("/").casefold()] = host_id
+            if not result.skip_token:
+                break
+            location_request.options.skip_token = result.skip_token
+
+    for item in items:
+        cluster_id = item.get("clusterId")
+        vm_id = item.get("vmResourceId")
+        vm_name = item.get("vmName")
+        location_id = item.get("customLocationId")
+        host_id = (
+            custom_location_hosts.get(location_id.rstrip("/").casefold())
+            if isinstance(location_id, str)
+            else None
+        )
+        if not isinstance(cluster_id, str) or not cluster_id:
+            parts = host_id.casefold().strip("/").split("/") if isinstance(host_id, str) else []
+            group = "/".join(parts[:4])
+            candidates = cluster_groups.get(group, [])
+            if len(candidates) > 1:
+                raise ValueError("VM custom location maps to multiple monitored clusters")
+            cluster_id = candidates[0] if candidates else ""
+        if (
+            not isinstance(cluster_id, str)
+            or not isinstance(vm_id, str)
+            or not isinstance(vm_name, str)
+            or cluster_id.casefold() not in virtual_machines
+        ):
+            continue
+        virtual_machines[cluster_id.casefold()].append(
+            {
+                "id": vm_id,
+                "name": vm_name,
+                "resource_group": _optional_string(item.get("vmResourceGroup")),
+                "location": _optional_string(item.get("vmLocation")),
+                "provisioning_state": _optional_string(item.get("provisioningState")),
+            }
+        )
     for machines in virtual_machines.values():
         machines.sort(key=lambda machine: (machine["name"].casefold(), machine["id"].casefold()))
     return virtual_machines
@@ -378,7 +416,7 @@ def _collect_under_lease(
         )
         vm_inventory_error = None
         vm_inventory_checked_at = isoformat(datetime.now(UTC))
-    except AzureError as error:
+    except (AzureError, ValueError) as error:
         virtual_machines_by_cluster = None
         vm_inventory_error = (
             getattr(getattr(error, "error", None), "code", None)
@@ -565,6 +603,11 @@ def preserve_previous_insights(
         "health_status",
     ):
         if field in previous_cluster:
+            if (
+                field in {"total_storage_bytes", "used_storage_bytes"}
+                and cluster_summary.get(field) is not None
+            ):
+                continue
             cluster_summary[field] = previous_cluster[field]
 
 
@@ -631,17 +674,39 @@ def _collect_insights(
         rows = events_by_cluster.get(key, [])
         if rows:
             try:
-                cluster.update(snapshot_from_events(cluster_id, rows))
+                snapshot = snapshot_from_events(cluster_id, rows)
+                _apply_insights_snapshot(cluster, snapshot)
             except InsightsQueryError as error:
                 logger.error("Insights payload was invalid for cluster %s", cluster_id)
                 _mark_insights_failed(cluster)
+                _restore_inventory_vm_count(cluster)
                 failures.append({"cluster_id": cluster_id, "error": error.__class__.__name__})
         elif successful_workspaces and key not in failed_clusters:
-            cluster.update(snapshot_from_events(cluster_id, []))
+            _apply_insights_snapshot(cluster, snapshot_from_events(cluster_id, []))
         else:
             _mark_insights_failed(cluster)
+            _restore_inventory_vm_count(cluster)
         if key in failed_clusters:
             failures.append({"cluster_id": cluster_id, "error": "InsightsQueryFailed"})
+
+
+def _apply_insights_snapshot(
+    cluster: dict[str, Any],
+    snapshot: dict[str, Any],
+) -> None:
+    for field in ("total_storage_bytes", "used_storage_bytes"):
+        if snapshot.get(field) is None:
+            snapshot[field] = cluster.get(field)
+    cluster.update(snapshot)
+    _restore_inventory_vm_count(cluster)
+
+
+def _restore_inventory_vm_count(cluster: dict[str, Any]) -> None:
+    if cluster.get("vm_inventory_status") != "available":
+        return
+    virtual_machines = cluster.get("virtual_machines")
+    if isinstance(virtual_machines, list):
+        cluster["vm_count"] = len(virtual_machines)
 
 
 def _mark_insights_failed(cluster: dict[str, Any]) -> None:
@@ -652,8 +717,6 @@ def _mark_insights_failed(cluster: dict[str, Any]) -> None:
         "vm_count",
         "running_vm_count",
         "stopped_vm_count",
-        "total_storage_bytes",
-        "used_storage_bytes",
         "active_errors",
         "active_warnings",
         "insights_metrics",

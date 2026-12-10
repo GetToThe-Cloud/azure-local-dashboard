@@ -16,8 +16,14 @@ flowchart LR
     Job -->|Managed identity| Tables
     Job -->|Lease, Parquet, summary| Metrics
     Job --> Summary
-    ACR[Azure Container Registry] --> API
-    ACR --> Job
+    Registry[GHCR release image or Azure Container Registry] --> API
+    Registry --> Job
+    GitHub[GitHub Releases API] -->|Latest stable release| Job
+    API -->|Platform Admin: check release| GitHub
+    API -->|Platform Admin: start update| Updater[Manual updater job]
+    Updater -->|Resolve stable release| GitHub
+    Updater -->|Versioned image and scoped ARM updates| API
+    Updater --> Job
 ```
 
 The web/API container has `minReplicas: 0`; the scheduled job is independent of dashboard traffic and exits after each collection run. The job uses a 60-second Blob lease with renewal to prevent overlapping executions. Azure SDK retry policies are used for transient control-plane and storage errors; failures are included in the dashboard summary and job logs.
@@ -48,13 +54,13 @@ Validation was performed against Microsoft Learn on 2026-12-08:
 - The [Azure Local documentation landing page](https://learn.microsoft.com/en-us/azure/azure-local/?view=azloc-2611) links the hyperconverged monitoring overview and metric guide separately from multi-rack and disconnected monitoring. This collector currently targets the documented hyperconverged cluster metrics only.
 - The [Azure Local cluster ARM schema](https://learn.microsoft.com/en-us/azure/templates/microsoft.azurestackhci/2024-01-01/clusters) identifies the cluster resource type and its ARM properties. The collector uses Azure Resource Graph to discover cluster resource IDs; it does not infer operational health from the ARM resource's existence.
 - The [Azure Local update ARM specification](https://github.com/Azure/azure-rest-api-specs/blob/main/specification/azurestackhci/resource-manager/Microsoft.AzureStackHCI/StackHCI/stable/2026-10-01/hci.json) defines read operations for `updateSummaries/default`, `updates`, and `updateRuns`. The collector maps only documented summary states; `lastChecked` and `lastUpdated` come directly from the update summary. This integration does not invoke `checkUpdates`, `prepare`, or `apply`.
-- Azure Local VM provisioning uses a [custom location](https://learn.microsoft.com/en-us/azure/azure-local/manage/create-arc-virtual-machines?view=azloc-2611). The collector joins `Microsoft.AzureStackHCI/virtualMachineInstances` to its `Microsoft.HybridCompute/machines` parent and uses the documented [`parentClusterResourceId` property](https://learn.microsoft.com/en-us/azure/templates/microsoft.hybridcompute/machines) to map the VM to a discovered cluster.
+- Azure Local VM provisioning uses a [custom location](https://learn.microsoft.com/en-us/azure/azure-local/manage/create-arc-virtual-machines?view=azloc-2611). The collector reads `Microsoft.AzureStackHCI/virtualMachineInstances` from `ExtensibilityResources` and joins its `Microsoft.HybridCompute/machines` parent. It uses `parentClusterResourceId` when available; otherwise it follows the custom location's `hostResourceId` to the Resource Bridge resource group, as in the [Azure Local LENS workbook](https://github.com/Azure/AzureLocal-LENS-Workbook/blob/main/workbooks/VMs/VMs.workbook). The fallback is used only when that group contains exactly one discovered cluster. Ambiguous mappings fail inventory collection and retain the previous snapshot, rather than associating a VM with the wrong cluster.
 
 The collector first queries ARM metric definitions and then requests only metric names from the documented catalog that the resource actually reports. It stores the requested primary aggregation and all returned dimensions. `latest_metrics` contains only series without dimensions or with a `Cluster` dimension; node/VM/volume series remain separate in `latest_metric_series` and historical Parquet. This avoids presenting an arbitrary node value as a cluster-wide value.
 
 ## Collection and storage
 
-1. The Container Apps Job queries `Microsoft.AzureStackHCI/clusters` and Azure Local VM instances in the configured subscription scopes using Azure Resource Graph. VM instances are associated to clusters through their Arc machine's exact parent-cluster resource ID.
+1. The Container Apps Job queries `Microsoft.AzureStackHCI/clusters` and Azure Local VM instances in the configured subscription scopes using Azure Resource Graph. VM instances are associated using their Arc machine's parent-cluster ID or an unambiguous custom-location Resource Bridge resource group.
 2. For each cluster, it queries available metric definitions and reads supported documented metrics from Azure Monitor Metrics.
 3. Checkpoints are kept in Azure Table Storage. The collector overlaps the previous interval and writes deterministic batch paths so reruns replace the same Parquet batch rather than duplicating it.
 4. If workspaces are configured, the collector makes read-only queries for `Event` rows with IDs 3000, 3002, 3003, and 3004 in the previous two hours. It uses the latest event of each type per cluster; partial query results are treated as failures. Insights snapshots are not copied to historical storage. Separately, `/api/events` queries warning/error/critical rows from the documented Health and SDDC event channels on demand, within the requested time range and exact authorized cluster IDs.
@@ -63,6 +69,8 @@ The collector first queries ARM metric definitions and then requests only metric
 7. `summaries/latest.json` contains dimension-aware latest metrics, VM inventory, optional Insights snapshots, read-only update summaries/history, and collection status. The API filters clusters and collector failures by exact resource ID and cluster grants before returning dashboard data.
 8. `/api/history` verifies cluster authorization, limits the range to 365 days, lists only that cluster's year partitions, downloads matching day files, and runs DuckDB over those files. It does not scan other clusters' histories.
 9. `/api/storage/history` queries only `Volume Size Total` and `Volume Size Available` from the authorized clusters' Parquet history. Per-cluster series remain visible independently; fleet points are populated only when every accessible cluster has both values at the exact same timestamp. The dashboard can deep-link a selected timestamp to the corresponding cluster storage view.
+
+The collector checks GitHub's latest stable release at most hourly. A Platform Admin can instead invoke a CSRF-protected online check immediately; it bypasses the cache, persists the result, and records an audit event. The separate updater resolves the stable release again when it runs and applies its version-tagged GHCR image. Failures are exposed rather than treated as a successful update.
 
 Azure Storage Tables are appropriate for the implemented low-throughput auth state because each account/session/rate-limit record is independently updated with ETags, and bootstrap is a single-partition entity-group transaction. Monitoring settings (including storage warning/critical thresholds) use the same ETag compare-and-swap mechanism and every change is audited. The implementation does not rely on cross-partition transactions. All auth records currently share one partition; load testing and partitioning are required before a large multi-tenant deployment.
 

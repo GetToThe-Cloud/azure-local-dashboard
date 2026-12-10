@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -87,6 +88,22 @@ def test_fetch_latest_release_validates_github_response(monkeypatch: pytest.Monk
     assert timeout == 10
 
 
+def test_release_workflow_publishes_version_and_latest_image_tags() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    workflow = (repository_root / ".github/workflows/release.yml").read_text(
+        encoding="utf-8"
+    )
+    publish_step = workflow.split(
+        "name: Build and publish public-ready container image", maxsplit=1
+    )[1].split("name: Publish GitHub release", maxsplit=1)[0]
+
+    version_tag = (
+        "ghcr.io/buzzict/azure-local-dashboard:${{ steps.release.outputs.version }}"
+    )
+    assert version_tag in publish_step
+    assert "ghcr.io/buzzict/azure-local-dashboard:latest" in publish_step
+
+
 def test_release_status_is_cached_for_one_hour_and_tracks_newer_release(tmp_path: Any) -> None:
     repository = SQLiteRepository(str(tmp_path / "release-status.db"))
     now = datetime(2026, 1, 1, tzinfo=UTC)
@@ -127,6 +144,17 @@ def test_release_status_surfaces_failed_checks(tmp_path: Any) -> None:
     assert status["check_status"] == "check_failed"
     assert status["error_code"] == "GitHubUnavailable"
     assert status["update_available"] is False
+
+
+def test_manual_release_check_bypasses_hourly_cache(tmp_path: Any) -> None:
+    repository = SQLiteRepository(str(tmp_path / "manual-release.db"))
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    refresh_release_status(repository, "0.6.1", now, lambda: _release("0.6.1"))
+    status = refresh_release_status(
+        repository, "0.6.1", now + timedelta(minutes=1), lambda: _release("0.6.2"), force=True
+    )
+    assert status["latest_version"] == "0.6.2"
+    assert status["update_available"] is True
 
 
 def test_update_template_preserves_configuration_and_updates_version() -> None:
@@ -212,7 +240,7 @@ def _resource(resource_id: str, container_name: str) -> dict[str, Any]:
     }
 
 
-def test_update_applies_release_images_to_all_targets_and_records_status(tmp_path: Any) -> None:
+def test_update_applies_versioned_image_to_all_targets_and_records_status(tmp_path: Any) -> None:
     repository = SQLiteRepository(str(tmp_path / "update-success.db"))
     write_state(
         repository,
@@ -244,18 +272,18 @@ def test_update_applies_release_images_to_all_targets_and_records_status(tmp_pat
         "0.5.0",
         targets,
         arm,  # type: ignore[arg-type]
-        lambda: _release("0.6.0"),
+        lambda: _release("0.6.2"),
     )
 
     assert result["status"] == "succeeded"
-    assert result["target_version"] == "0.6.0"
+    assert result["target_version"] == "0.6.2"
     for target in targets:
         resource = arm.resources[target.resource_id]
         assert resource_matches(
             resource,
             target.container_name,
-            f"{IMAGE_REPOSITORY}:0.6.0",
-            "0.6.0",
+            f"{IMAGE_REPOSITORY}:0.6.2",
+            "0.6.2",
         )
     assert repository.get(UPDATE_EXECUTION_KEY)[0]["status"] == "succeeded"
 
@@ -332,7 +360,9 @@ def _new_admin_client(
     return TestClient(app)
 
 
-def test_platform_admin_can_start_one_update_job(client: TestClient) -> None:
+def test_platform_admin_can_start_one_update_job(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     starter = FakeJobStarter()
     with _new_admin_client(
         client, "/subscriptions/one/resourceGroups/rg/providers/Microsoft.App/jobs/updater", starter
@@ -352,6 +382,7 @@ def test_platform_admin_can_start_one_update_job(client: TestClient) -> None:
         assert bootstrap.status_code == 200
         csrf = admin_client.cookies["ops_csrf"]
         repository = admin_client.app.state.repository
+        monkeypatch.setattr("app.release_updates._fetch_release", lambda _url: _release("0.6.2"))
         write_state(
             repository,
             RELEASE_STATUS_KEY,
@@ -366,6 +397,12 @@ def test_platform_admin_can_start_one_update_job(client: TestClient) -> None:
                 "update_available": True,
             },
         )
+        assert admin_client.post("/api/admin/application-update/check").status_code == 403
+        checked = admin_client.post(
+            "/api/admin/application-update/check", headers={"X-CSRF-Token": csrf}
+        )
+        assert checked.status_code == 200
+        assert checked.json()["latest_version"] == "0.6.2"
         response = admin_client.post(
             "/api/admin/application-update/start",
             headers={"X-CSRF-Token": csrf},
@@ -427,4 +464,8 @@ def test_application_update_endpoint_is_platform_admin_only(client: TestClient) 
         assert login.status_code == 200
 
         assert update_client.get("/api/admin/application-update").status_code == 403
+        assert update_client.post(
+            "/api/admin/application-update/check",
+            headers={"X-CSRF-Token": update_client.cookies["ops_csrf"]},
+        ).status_code == 403
         assert starter.calls == 0

@@ -198,6 +198,13 @@ type DashboardData = {
   total_storage_bytes: number | null
   used_storage_bytes: number | null
   storage_used_percent: number | null
+  metric_coverage: {
+    expected_clusters: number
+    vm_inventory_clusters: number
+    vm_state_clusters: number
+    storage_clusters: number
+    event_clusters: number
+  }
   storage_thresholds: StorageThresholds
   active_errors: number | null
   active_warnings: number | null
@@ -361,6 +368,13 @@ const EMPTY_DASHBOARD: DashboardData = {
   total_storage_bytes: null,
   used_storage_bytes: null,
   storage_used_percent: null,
+  metric_coverage: {
+    expected_clusters: 0,
+    vm_inventory_clusters: 0,
+    vm_state_clusters: 0,
+    storage_clusters: 0,
+    event_clusters: 0,
+  },
   storage_thresholds: { storage_warning_percent: 75, storage_critical_percent: 85 },
   active_errors: null,
   active_warnings: null,
@@ -611,8 +625,14 @@ function App() {
   const applicationUpdateQuery = useQuery({
     queryKey: ['application-update'],
     queryFn: () => api<ApplicationUpdateStatus>('/api/admin/application-update'),
-    enabled: Boolean(user && isPlatformAdmin && url.pathname === '/collector'),
+    enabled: Boolean(user && isPlatformAdmin && ['/collector', '/updates'].includes(url.pathname)),
     refetchInterval: 60_000,
+  })
+  const checkApplicationUpdateMutation = useMutation({
+    mutationFn: () => api('/api/admin/application-update/check', { method: 'POST' }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['application-update'] })
+    },
   })
   const startApplicationUpdateMutation = useMutation({
     mutationFn: () => api('/api/admin/application-update/start', { method: 'POST' }),
@@ -985,11 +1005,11 @@ function App() {
                   onSettingsRetry={() => void monitoringSettingsQuery.refetch()}
                   onSaveSettings={saveMonitoringSettings}
                   isPlatformAdmin={isPlatformAdmin}
-                  applicationUpdateQuery={applicationUpdateQuery}
-                  onApplicationUpdateRetry={() => void applicationUpdateQuery.refetch()}
+                  applicationUpdateQuery={{ ...applicationUpdateQuery, checking: checkApplicationUpdateMutation.isPending }}
+                  onApplicationUpdateRetry={() => checkApplicationUpdateMutation.mutate()}
                   onStartApplicationUpdate={() => startApplicationUpdateMutation.mutate()}
                   startingApplicationUpdate={startApplicationUpdateMutation.isPending}
-                  applicationUpdateError={startApplicationUpdateMutation.error}
+                  applicationUpdateError={checkApplicationUpdateMutation.error ?? startApplicationUpdateMutation.error}
                 />
               : <EmptyState title={t('noPermission')} reason="This page requires the Operations Admin role." />
           ) : url.pathname === '/admin/users' ? (
@@ -1028,6 +1048,12 @@ function App() {
               onSeverityChange={(value) => updateQuery('severity', value === 'all' ? '' : value)}
               onStorageRetry={() => void storageQuery.refetch()}
               onStoragePoint={(timestamp) => navigate(storageDateRoute(timestamp))}
+              isPlatformAdmin={isPlatformAdmin}
+              applicationUpdateQuery={{ ...applicationUpdateQuery, checking: checkApplicationUpdateMutation.isPending }}
+              onApplicationUpdateRetry={() => checkApplicationUpdateMutation.mutate()}
+              onStartApplicationUpdate={() => startApplicationUpdateMutation.mutate()}
+              startingApplicationUpdate={startApplicationUpdateMutation.isPending}
+              applicationUpdateError={checkApplicationUpdateMutation.error ?? startApplicationUpdateMutation.error}
             />
           )}
         </main>
@@ -1684,6 +1710,11 @@ function Dashboard({
   })
   const overview = route === '/'
   const dataReason = 'Unavailable: not collected by the current API'
+  const coverageText = (reported: number, metric: string) => (
+    data.metric_coverage.expected_clusters === 0
+      ? `No cluster ${metric} data`
+      : `${reported}/${data.metric_coverage.expected_clusters} clusters report ${metric}`
+  )
 
   return (
     <>
@@ -1711,10 +1742,10 @@ function Dashboard({
               { label: `${formatOptional(data.health_counts.critical)} critical`, path: '/clusters?health=critical', tone: 'crit', onNavigate: onOpenRoute },
               { label: `${formatOptional(data.health_counts.warning)} warning`, path: '/clusters?health=warning', tone: 'warn', onNavigate: onOpenRoute },
             ]} />
-            <KpiCard label="Running VMs / total" value={`${formatOptional(data.running_vms)} / ${formatOptional(data.total_vms)}`} detail={data.total_vms === null ? dataReason : `${formatOptional(data.stopped_vms)} stopped`} icon={<Cpu size={17} />} accent="green" title={data.total_vms === null ? dataReason : undefined} onClick={() => onOpenRoute('/vms')} />
-            <KpiCard label="Storage used" value={data.storage_used_percent === null ? '—' : `${formatNumber(data.storage_used_percent)}%`} detail={data.storage_used_percent === null ? dataReason : `${formatOptionalBytes(data.used_storage_bytes)} of ${formatOptionalBytes(data.total_storage_bytes)}`} icon={<HardDrive size={17} />} accent="amber" title={data.storage_used_percent === null ? dataReason : undefined} onClick={() => onOpenRoute('/storage')} />
-            <KpiCard label="Active errors / warnings" value={`${formatOptional(data.active_errors)} / ${formatOptional(data.active_warnings)}`} detail={data.active_errors === null && data.active_warnings === null ? 'Unavailable: no event metrics in Log Analytics' : 'Based on collected cluster status'} icon={<TriangleAlert size={17} />} accent="red" title={data.active_errors === null && data.active_warnings === null ? 'Unavailable: no event metrics in Log Analytics' : undefined} onClick={() => onOpenRoute('/events')} />
-            <KpiCard label="Updates available" value={formatOptional(data.updates_available)} detail={data.updates_available === null ? 'Status unknown: update data has not been collected' : 'Available cluster updates'} icon={<FileClock size={17} />} accent="violet" onClick={() => onOpenRoute('/updates')} />
+            <KpiCard label="Running VMs / total" value={`${formatOptional(data.running_vms)} / ${formatOptional(data.total_vms)}`} detail={`${coverageText(data.metric_coverage.vm_inventory_clusters, 'VM totals')} · ${coverageText(data.metric_coverage.vm_state_clusters, 'VM states')}`} icon={<Cpu size={17} />} accent="green" title={data.total_vms === null ? dataReason : undefined} onClick={() => onOpenRoute('/vms')} />
+            <KpiCard label="Storage used" value={data.storage_used_percent === null ? '—' : `${formatNumber(data.storage_used_percent)}%`} detail={data.storage_used_percent === null ? coverageText(data.metric_coverage.storage_clusters, 'storage values') : `${formatOptionalBytes(data.used_storage_bytes)} of ${formatOptionalBytes(data.total_storage_bytes)} · ${coverageText(data.metric_coverage.storage_clusters, 'storage values')}`} icon={<HardDrive size={17} />} accent="amber" title={data.storage_used_percent === null ? dataReason : undefined} onClick={() => onOpenRoute('/storage')} />
+            <KpiCard label="Active errors / warnings" value={`${formatOptional(data.active_errors)} / ${formatOptional(data.active_warnings)}`} detail={data.active_errors === null && data.active_warnings === null ? `Unavailable: no event metrics in Log Analytics · ${coverageText(data.metric_coverage.event_clusters, 'event metrics')}` : coverageText(data.metric_coverage.event_clusters, 'event metrics')} icon={<TriangleAlert size={17} />} accent="red" title={data.active_errors === null && data.active_warnings === null ? 'Unavailable: no event metrics in Log Analytics' : undefined} onClick={() => onOpenRoute('/events')} />
+            <KpiCard label="Cluster updates available" value={formatOptional(data.updates_available)} detail={data.updates_available === null ? 'Status unknown: update data has not been collected' : 'Available Azure Local cluster updates'} icon={<FileClock size={17} />} accent="violet" onClick={() => onOpenRoute('/updates')} />
             <KpiCard label="Average uptime" value={formatUptime(data.average_uptime_seconds)} detail={data.average_uptime_seconds === null ? 'Unavailable: uptime has not been collected' : 'Average across reported nodes'} icon={<Clock3 size={17} />} accent="slate" title={data.average_uptime_seconds === null ? 'Not collected yet' : undefined} onClick={() => onOpenRoute('/clusters')} />
           </section>
           <DataFreshness source="Azure Local collector" timestamp={data.last_successful_collection} intervalMinutes={collectionIntervalMinutes} />
@@ -2364,6 +2395,7 @@ type QueryState<T> = {
   error: unknown
   isError: boolean
   isLoading: boolean
+  checking?: boolean
 }
 
 function CollectorPage({
@@ -2455,6 +2487,17 @@ export function ApplicationUpdatePanel({
 }) {
   const status = query.data
   const executionStatus = status?.execution.status
+  const installedAheadOfCachedRelease = Boolean(
+    status?.current_version.match(/^\d+\.\d+\.\d+$/)
+    && status.latest_version?.match(/^\d+\.\d+\.\d+$/)
+    && (() => {
+      const current = status.current_version.split('.').map(Number)
+      const latest = status.latest_version!.split('.').map(Number)
+      return current[0] > latest[0]
+        || (current[0] === latest[0] && current[1] > latest[1])
+        || (current[0] === latest[0] && current[1] === latest[1] && current[2] > latest[2])
+    })(),
+  )
   const updateRunning = executionStatus === 'starting' || executionStatus === 'queued' || executionStatus === 'running'
   const canStart = Boolean(
     status?.update_job_configured
@@ -2470,7 +2513,9 @@ export function ApplicationUpdatePanel({
           <h2>Application updates</h2>
           <p>Stable GitHub releases are checked hourly by the scheduled collector.</p>
         </div>
-        <button className="button button-secondary" onClick={onRetry}>{t('retry')}</button>
+        <button className="button button-secondary" disabled={query.checking} onClick={onRetry}>
+          {query.checking ? 'Checking online…' : 'Check online for updates'}
+        </button>
       </div>
       {query.isError ? <ErrorState error={query.error} onRetry={onRetry} /> : query.isLoading ? (
         <div className="chart-empty"><span className="loading-line" /> Checking release status…</div>
@@ -2478,7 +2523,7 @@ export function ApplicationUpdatePanel({
         <>
           <div className="detail-grid">
             <DetailCard icon={<PackageCheck size={17} />} label="Installed version" value={status.current_version} note="Version reported by this deployment." />
-            <DetailCard icon={<RefreshCw size={17} />} label="Latest stable release" value={status.latest_version ?? '—'} note={status.check_status === 'check_failed' ? `Check failed: ${status.error_code ?? 'unknown error'}` : status.check_status === 'not_checked' ? 'Waiting for the first scheduled check.' : status.update_available ? 'A newer release is available.' : 'This deployment is up to date.'} />
+            <DetailCard icon={<RefreshCw size={17} />} label="Latest stable release" value={status.latest_version ?? '—'} note={status.check_status === 'check_failed' ? `Check failed: ${status.error_code ?? 'unknown error'}` : status.check_status === 'not_checked' ? 'Waiting for the first scheduled check.' : status.update_available ? 'A newer release is available.' : installedAheadOfCachedRelease ? 'Installed version is newer than the cached release. Check online.' : 'This deployment is up to date.'} />
             <DetailCard icon={<Clock3 size={17} />} label="Last checked" value={formatDate(status.checked_at)} note={status.last_successful_check_at ? `Last successful check: ${formatDate(status.last_successful_check_at)}` : 'No successful release check yet.'} />
             <DetailCard icon={<Activity size={17} />} label="Update job" value={executionStatus ?? 'Not started'} note={status.execution.target_version ? `Target: ${status.execution.target_version}` : status.execution.error_code ?? 'Updates require Platform Admin access.'} />
           </div>
@@ -2815,6 +2860,12 @@ function UnavailablePage({
   onSeverityChange,
   onStorageRetry,
   onStoragePoint,
+  isPlatformAdmin,
+  applicationUpdateQuery,
+  onApplicationUpdateRetry,
+  onStartApplicationUpdate,
+  startingApplicationUpdate,
+  applicationUpdateError,
 }: {
   path: string
   onOpenRoute: (path: string) => void
@@ -2833,6 +2884,12 @@ function UnavailablePage({
   onSeverityChange: (severity: string) => void
   onStorageRetry: () => void
   onStoragePoint: (timestamp: string) => void
+  isPlatformAdmin: boolean
+  applicationUpdateQuery: QueryState<ApplicationUpdateStatus>
+  onApplicationUpdateRetry: () => void
+  onStartApplicationUpdate: () => void
+  startingApplicationUpdate: boolean
+  applicationUpdateError: unknown
 }) {
   if (path === '/events') {
     return (
@@ -2869,9 +2926,9 @@ function UnavailablePage({
       <section className="page-section">
         <div className="page-heading"><div><div className="eyebrow">CAPACITY</div><h1>Storage</h1><p className="page-subtitle">Capacity from the latest cluster and volume snapshots.</p></div></div>
         <div className="detail-grid">
-          <DetailCard icon={<HardDrive size={17} />} label="Used" value={formatOptionalBytes(data.used_storage_bytes)} note="Sum of available cluster values." />
-          <DetailCard icon={<Boxes size={17} />} label="Total" value={formatOptionalBytes(data.total_storage_bytes)} note="Sum of available cluster values." />
-          <DetailCard icon={<Activity size={17} />} label="Usage percentage" value={data.storage_used_percent === null ? '—' : `${formatNumber(data.storage_used_percent)}%`} note={data.storage_used_percent === null ? 'Unavailable: capacity metric is missing.' : 'Calculated by the API from current capacity.'} />
+          <DetailCard icon={<HardDrive size={17} />} label="Used" value={formatOptionalBytes(data.used_storage_bytes)} note={`${data.metric_coverage.storage_clusters}/${data.metric_coverage.expected_clusters} clusters report storage values.`} />
+          <DetailCard icon={<Boxes size={17} />} label="Total" value={formatOptionalBytes(data.total_storage_bytes)} note={`${data.metric_coverage.storage_clusters}/${data.metric_coverage.expected_clusters} clusters report storage values.`} />
+          <DetailCard icon={<Activity size={17} />} label="Usage percentage" value={data.storage_used_percent === null ? '—' : `${formatNumber(data.storage_used_percent)}%`} note={data.storage_used_percent === null ? 'Unavailable: no complete storage values were reported.' : `Calculated from ${data.metric_coverage.storage_clusters} reporting clusters.`} />
         </div>
         <TrendChart
           result={storageHistory}
@@ -2906,6 +2963,12 @@ function UnavailablePage({
         clusters={data.clusters}
         intervalMinutes={data.update_collection_interval_hours * 60}
         onOpenRoute={onOpenRoute}
+        isPlatformAdmin={isPlatformAdmin}
+        applicationUpdateQuery={applicationUpdateQuery}
+        onApplicationUpdateRetry={onApplicationUpdateRetry}
+        onStartApplicationUpdate={onStartApplicationUpdate}
+        startingApplicationUpdate={startingApplicationUpdate}
+        applicationUpdateError={applicationUpdateError}
       />
     )
   }
@@ -2913,6 +2976,9 @@ function UnavailablePage({
 }
 
 type VmInventoryCluster = Pick<Cluster, 'id' | 'name'> & {
+  vm_count?: number | null
+  running_vm_count?: number | null
+  stopped_vm_count?: number | null
   virtual_machines?: VirtualMachine[]
   vm_inventory_status?: string
   vm_inventory_checked_at?: string | null
@@ -2938,6 +3004,14 @@ export function VirtualMachinesOverview({
   const failedInventoryClusters = clusters.filter(
     (cluster) => cluster.vm_inventory_status === 'collection_failed',
   ).length
+  const vmCountReportingClusters = clusters.filter((cluster) =>
+    cluster.vm_inventory_status === 'available'
+      ? Array.isArray(cluster.virtual_machines)
+      : typeof cluster.vm_count === 'number',
+  ).length
+  const vmStateReportingClusters = clusters.filter((cluster) =>
+    typeof cluster.running_vm_count === 'number' && typeof cluster.stopped_vm_count === 'number',
+  ).length
   const inventory = clusters.flatMap((cluster) =>
     (cluster.virtual_machines ?? []).map((virtualMachine) => ({ cluster, virtualMachine })),
   )
@@ -2951,9 +3025,9 @@ export function VirtualMachinesOverview({
     <section className="page-section">
       <div className="page-heading"><div><div className="eyebrow">INVENTORY</div><h1>Virtual machines</h1><p className="page-subtitle">Azure Local VM instances across accessible clusters.</p></div></div>
       <div className="detail-grid">
-        <DetailCard icon={<Cpu size={17} />} label="Total" value={formatOptional(totalVms)} note={inventoryComplete ? 'Azure Resource Graph inventory.' : totalVms === null ? 'Not collected yet' : 'Aggregated Azure Local state count.'} />
-        <DetailCard icon={<CheckCircle2 size={17} />} label="Running" value={formatOptional(runningVms)} note={runningVms === null ? 'State counts not collected yet' : 'Reported by Azure Local Insights.'} />
-        <DetailCard icon={<CircleHelp size={17} />} label="Stopped" value={formatOptional(stoppedVms)} note={stoppedVms === null ? 'State counts not collected yet' : 'Reported by Azure Local Insights.'} />
+        <DetailCard icon={<Cpu size={17} />} label="Total" value={formatOptional(totalVms)} note={`${vmCountReportingClusters}/${clusters.length} clusters report VM totals.`} />
+        <DetailCard icon={<CheckCircle2 size={17} />} label="Running" value={formatOptional(runningVms)} note={`${vmStateReportingClusters}/${clusters.length} clusters report VM state counts.`} />
+        <DetailCard icon={<CircleHelp size={17} />} label="Stopped" value={formatOptional(stoppedVms)} note={`${vmStateReportingClusters}/${clusters.length} clusters report VM state counts.`} />
       </div>
       {!inventoryComplete && clusters.length > 0 && (
         <div className="warning-banner" role="status">
@@ -3009,16 +3083,37 @@ export function UpdatesOverview({
   clusters,
   intervalMinutes,
   onOpenRoute,
+  isPlatformAdmin,
+  applicationUpdateQuery,
+  onApplicationUpdateRetry,
+  onStartApplicationUpdate,
+  startingApplicationUpdate,
+  applicationUpdateError,
 }: {
   clusters: Cluster[]
   intervalMinutes: number
   onOpenRoute: (path: string) => void
+  isPlatformAdmin: boolean
+  applicationUpdateQuery: QueryState<ApplicationUpdateStatus>
+  onApplicationUpdateRetry: () => void
+  onStartApplicationUpdate: () => void
+  startingApplicationUpdate: boolean
+  applicationUpdateError: unknown
 }) {
   return (
     <section className="page-section">
       <div className="page-heading">
-        <div><div className="eyebrow">LIFECYCLE</div><h1>Updates</h1><p className="page-subtitle">Read-only availability and installation state from the Azure Local updates API.</p></div>
+        <div><div className="eyebrow">LIFECYCLE</div><h1>Updates</h1><p className="page-subtitle">Azure Local cluster updates, plus application release controls for Platform Admins.</p></div>
       </div>
+      {isPlatformAdmin && (
+        <ApplicationUpdatePanel
+          query={applicationUpdateQuery}
+          onRetry={onApplicationUpdateRetry}
+          onStart={onStartApplicationUpdate}
+          starting={startingApplicationUpdate}
+          startError={applicationUpdateError}
+        />
+      )}
       {clusters.length === 0 ? (
         <EmptyState title="No accessible clusters" reason="No cluster update data is available for this account." action="View clusters" onAction={() => onOpenRoute('/clusters')} />
       ) : (

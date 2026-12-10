@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from json import JSONDecodeError
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from app.repository import StateRepository
@@ -40,14 +40,6 @@ def version_tuple(version: str) -> tuple[int, int, int]:
 
 def fetch_latest_release() -> dict[str, str]:
     return _fetch_release(GITHUB_RELEASES_API)
-
-
-def fetch_release(version: str) -> dict[str, str]:
-    version_tuple(version)
-    encoded_version = quote(version, safe="")
-    return _fetch_release(
-        f"https://api.github.com/repos/{RELEASE_REPOSITORY}/releases/tags/{encoded_version}"
-    )
 
 
 def _fetch_release(url: str) -> dict[str, str]:
@@ -145,12 +137,14 @@ def refresh_release_status(
     current_version: str,
     now: datetime | None = None,
     fetcher: Callable[[], dict[str, str]] = fetch_latest_release,
+    *,
+    force: bool = False,
 ) -> dict[str, Any]:
     checked_at = (now or datetime.now(UTC)).astimezone(UTC)
     stored = repository.get(RELEASE_STATUS_KEY)
     previous = stored[0] if stored is not None else {}
     previous_checked_at = previous.get("checked_at")
-    if isinstance(previous_checked_at, str):
+    if not force and isinstance(previous_checked_at, str):
         try:
             if checked_at - parse_datetime(previous_checked_at) < RELEASE_CHECK_INTERVAL:
                 return application_update_status(repository, current_version)

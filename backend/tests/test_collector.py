@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from azure.mgmt.resourcegraph.models import QueryRequest
 
 from app.collector import (
@@ -99,6 +100,37 @@ def test_cluster_node_discovery_uses_parent_relationship_and_paginates() -> None
     assert client.requests[1].options.skip_token == "next-page"
 
 
+def test_vm_discovery_resolves_custom_location_only_when_cluster_is_unambiguous() -> None:
+    cluster = "/subscriptions/test/resourceGroups/site/providers/Microsoft.AzureStackHCI/clusters/a"
+    host = (
+        "/subscriptions/test/resourceGroups/site/providers/"
+        "Microsoft.ResourceConnector/appliances/b"
+    )
+
+    class FakeResourceGraphClient:
+        def resources(self, request: QueryRequest) -> SimpleNamespace:
+            if "customlocations" in request.query:
+                return SimpleNamespace(
+                    data=[{"id": "/location", "hostResourceId": host}], skip_token=None
+                )
+            return SimpleNamespace(
+                data=[{"vmResourceId": "/vm/one", "vmName": "vm-one",
+                       "customLocationId": "/LOCATION/"}],
+                skip_token=None,
+            )
+
+    client = FakeResourceGraphClient()
+    result = discover_cluster_virtual_machines(client, ("test",), [{"id": cluster}])  # type: ignore[arg-type]
+    assert result[cluster.casefold()][0]["name"] == "vm-one"
+
+    with pytest.raises(ValueError, match="multiple monitored clusters"):
+        discover_cluster_virtual_machines(
+            client,  # type: ignore[arg-type]
+            ("test",),
+            [{"id": cluster}, {"id": cluster[:-1] + "b"}],
+        )
+
+
 def test_vm_discovery_joins_instance_custom_location_to_cluster_and_paginates() -> None:
     cluster_a = "/subscriptions/test/clusters/cluster-a"
     cluster_b = "/subscriptions/test/clusters/cluster-b"
@@ -178,7 +210,8 @@ def test_vm_discovery_joins_instance_custom_location_to_cluster_and_paginates() 
     assert "microsoft.azurestackhci/virtualmachineinstances" in client.requests[0].query
     assert "microsoft.hybridcompute/machines" in client.requests[0].query
     assert "properties.parentClusterResourceId" in client.requests[0].query
-    assert cluster_a in client.requests[0].query
+    assert "ExtensibilityResources" in client.requests[0].query
+    assert "extendedLocation.name" in client.requests[0].query
     assert client.requests[1].options.skip_token == "next-page"
 
 
@@ -312,6 +345,60 @@ def test_metric_refresh_preserves_insights_event_freshness_metadata() -> None:
         "insights_event_timestamps"
     ]
     assert cluster_summary["nodes"] == previous_cluster["nodes"]
+
+
+def test_metric_refresh_prefers_current_storage_metrics_over_previous_insights() -> None:
+    cluster_summary = {"total_storage_bytes": 1000, "used_storage_bytes": 600}
+    previous_cluster = {"total_storage_bytes": None, "used_storage_bytes": None}
+
+    preserve_previous_insights(cluster_summary, previous_cluster)
+
+    assert cluster_summary["total_storage_bytes"] == 1000
+    assert cluster_summary["used_storage_bytes"] == 600
+
+
+def test_empty_insights_preserves_monitor_storage_and_resource_graph_vm_count(
+    monkeypatch: Any,
+) -> None:
+    cluster_id = "/subscriptions/test/clusters/cluster-a"
+
+    class FakeLogsClient:
+        def __init__(self, credential: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("app.collector.LogsQueryClient", FakeLogsClient)
+    monkeypatch.setattr("app.collector.query_insights_events", lambda *_: [])
+    cluster = {
+        "id": cluster_id,
+        "total_storage_bytes": 1000,
+        "used_storage_bytes": 600,
+        "vm_inventory_status": "available",
+        "virtual_machines": [{"id": "vm-1"}, {"id": "vm-2"}],
+        "vm_count": None,
+    }
+    failures: list[dict[str, str]] = []
+    lease = SimpleNamespace(ensure_owned=lambda: None)
+    config = SimpleNamespace(
+        log_analytics_workspaces=(SimpleNamespace(workspace_id="workspace"),)
+    )
+
+    _collect_insights(
+        None,
+        config,  # type: ignore[arg-type]
+        [{"id": cluster_id, "arc_node_resource_ids": []}],
+        [cluster],
+        failures,
+        lease,  # type: ignore[arg-type]
+    )
+
+    assert cluster["insights_status"] == "no_data"
+    assert cluster["total_storage_bytes"] == 1000
+    assert cluster["used_storage_bytes"] == 600
+    assert cluster["vm_count"] == 2
+    assert failures == []
 
 
 def test_update_collection_interval_uses_last_attempt_including_failed_attempts() -> None:

@@ -2,7 +2,7 @@
 
 A low-cost, read-only operations dashboard for Azure Local clusters. The repository contains a React/TypeScript dashboard, FastAPI service, Azure Resource Graph and Azure Monitor Metrics collector, Azure Table/Blob persistence, Container Apps infrastructure, and GitHub Actions workflows.
 
-> **Implementation status:** this is the working 0.6.1 release, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
+> **Implementation status:** this is the working 0.6.3 release, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
 
 ## What works today
 
@@ -34,9 +34,9 @@ The button loads the latest version-pinned ARM template from the `main` branch t
 
 See the [portal deployment guide](DEPLOYMENT.md#deploy-a-published-release-with-the-azure-button) for parameter formats, first-admin setup, and troubleshooting.
 
-Merging a new SemVer section at the top of `CHANGELOG.md` to `main` automatically runs the Release workflow. It verifies the frontend/backend versions, builds and publishes the versioned image in `ghcr.io/buzzict/azure-local-dashboard`, compiles a matching ARM template, creates the GitHub release, and updates the CORS-enabled `azuredeploy.json` on `main`. Existing release tags and manual workflow dispatch remain supported. Configure a classic personal access token with `write:packages` scope as the repository Actions secret `GHCR_TOKEN`; keep the GHCR package public after its first publication. GitHub release assets follow repository visibility, so the repository must also be public for everyone to use the button. The existing **Deploy** workflow remains available for testing your own Azure environment.
+Merging a new SemVer section at the top of `CHANGELOG.md` to `main` automatically runs the Release workflow. It verifies the frontend/backend versions, builds and publishes the versioned image in `ghcr.io/buzzict/azure-local-dashboard`, compiles a matching ARM template, creates the GitHub release, and updates the CORS-enabled `azuredeploy.json` on `main`. Manual workflow dispatch from `main` is also supported. Configure a classic personal access token with `write:packages` scope as the repository Actions secret `GHCR_TOKEN`; keep the GHCR package public after its first publication. GitHub release assets follow repository visibility, so the repository must also be public for everyone to use the button. The existing **Deploy** workflow remains available for testing your own Azure environment.
 
-Existing deployments check GitHub for a newer stable release hourly through the scheduled collector. A Platform Admin can review the version and start the dedicated update job from **Collector status**; updates are not applied automatically. See the [deployment guide](DEPLOYMENT.md#release-updates) for the updater identity, required Azure permissions, and behavior.
+Existing deployments check GitHub for a newer stable release hourly through the scheduled collector. A Platform Admin can check online immediately and start the dedicated update job from **Updates** or **Collector status**; updates are not applied automatically. See the [deployment guide](DEPLOYMENT.md#release-updates) for the updater identity, required Azure permissions, and behavior.
 
 ## Important capability boundaries
 

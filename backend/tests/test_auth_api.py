@@ -254,6 +254,55 @@ def test_dashboard_prefers_vm_inventory_count_when_available(client: TestClient)
     assert dashboard["total_vms"] == 2
 
 
+def test_dashboard_shows_known_partial_metrics_with_cluster_coverage(
+    client: TestClient,
+) -> None:
+    bootstrap_admin(client)
+    client.app.state.monitoring_store.summary["clusters"] = [
+        {
+            "id": (
+                "/subscriptions/one/resourceGroups/rg/providers/"
+                "Microsoft.AzureStackHCI/clusters/reported"
+            ),
+            "name": "reported",
+            "vm_inventory_status": "available",
+            "virtual_machines": [{"id": "vm-1"}, {"id": "vm-2"}],
+            "running_vm_count": 1,
+            "stopped_vm_count": 1,
+            "used_storage_bytes": 60,
+            "total_storage_bytes": 100,
+            "active_errors": 2,
+            "active_warnings": 1,
+            "latest_metrics": {},
+        },
+        {
+            "id": (
+                "/subscriptions/one/resourceGroups/rg/providers/"
+                "Microsoft.AzureStackHCI/clusters/missing"
+            ),
+            "name": "missing",
+            "vm_inventory_status": "collection_failed",
+            "latest_metrics": {},
+        },
+    ]
+
+    dashboard = client.get("/api/dashboard").json()
+
+    assert dashboard["total_vms"] == 2
+    assert dashboard["running_vms"] == 1
+    assert dashboard["total_storage_bytes"] == 100
+    assert dashboard["used_storage_bytes"] == 60
+    assert dashboard["storage_used_percent"] == 60.0
+    assert dashboard["active_errors"] == 2
+    assert dashboard["metric_coverage"] == {
+        "expected_clusters": 2,
+        "vm_inventory_clusters": 1,
+        "vm_state_clusters": 1,
+        "storage_clusters": 1,
+        "event_clusters": 1,
+    }
+
+
 def test_update_aggregate_remains_unknown_when_any_accessible_cluster_is_unknown(
     client: TestClient,
 ) -> None:
@@ -346,7 +395,10 @@ def test_cluster_permissions_filter_aggregates_and_detail_reads(client: TestClie
         {"cluster_id": monitoring_store.summary["clusters"][0]["id"], "error": "MonitorError"},
         {"cluster_id": monitoring_store.summary["clusters"][1]["id"], "error": "MonitorError"},
     ]
-    assert client.get("/api/dashboard").json()["total_vms"] is None
+    admin_dashboard = client.get("/api/dashboard").json()
+    assert admin_dashboard["total_vms"] == 2
+    assert admin_dashboard["metric_coverage"]["vm_inventory_clusters"] == 1
+    assert admin_dashboard["metric_coverage"]["expected_clusters"] == 2
     token = client.cookies["ops_csrf"]
     create = client.post(
         "/api/admin/users",
@@ -374,6 +426,8 @@ def test_cluster_permissions_filter_aggregates_and_detail_reads(client: TestClie
     dashboard = client.get("/api/dashboard")
     assert dashboard.status_code == 200
     assert [cluster["name"] for cluster in dashboard.json()["clusters"]] == ["visible"]
+    assert dashboard.json()["total_vms"] == 2
+    assert dashboard.json()["metric_coverage"]["expected_clusters"] == 1
     assert dashboard.json()["clusters"][0]["updates"] == [{"name": "visible-update"}]
     assert dashboard.json()["clusters"][0]["update_runs"] == [{"state": "Succeeded"}]
     assert dashboard.json()["total_clusters"] == 1

@@ -18,7 +18,7 @@ from azure.identity import ManagedIdentityCredential
 from app.release_updates import (
     UPDATE_EXECUTION_KEY,
     ReleaseCheckError,
-    fetch_release,
+    fetch_latest_release,
     update_execution_if_request,
     version_tuple,
 )
@@ -261,7 +261,7 @@ def apply_release_update(
     current_version: str,
     targets: list[UpdateTarget],
     arm_client: ArmClient,
-    release_fetcher: Callable[[], dict[str, str]] | None = None,
+    latest_release_fetcher: Callable[[], dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     started_at = isoformat(datetime.now(UTC))
     stored = repository.get(UPDATE_EXECUTION_KEY)
@@ -281,15 +281,12 @@ def apply_release_update(
         raise UpdateDeploymentError("UpdateRequestChanged")
 
     try:
-        target_version = execution.get("target_version")
-        if not isinstance(target_version, str):
-            raise UpdateDeploymentError("UpdateTargetVersionMissing")
         release = (
-            release_fetcher() if release_fetcher is not None else fetch_release(target_version)
+            latest_release_fetcher()
+            if latest_release_fetcher is not None
+            else fetch_latest_release()
         )
         version = release["version"]
-        if version != target_version:
-            raise UpdateDeploymentError("ReleaseVersionMismatch")
         if version_tuple(version) <= version_tuple(current_version):
             completed = update_execution_if_request(
                 repository,

@@ -4,6 +4,38 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-10
+
+### Added
+
+- Platform Admins can check GitHub for a stable release immediately from Updates or Collector status.
+
+### Fixed
+
+- Discover Azure Local VM instances from Resource Graph's extensibility table and associate them through their Arc machine or custom location and Resource Bridge.
+- Reject ambiguous custom-location associations rather than assigning VMs to an arbitrary cluster.
+- Install the versioned image for the verified release instead of a potentially changing `latest` tag.
+- Publish releases only from `main`, preventing a release from diverging from the source branch.
+
+### Changed
+
+- Restored the 0.6.2 application changes that were published from a commit outside `main`.
+
+## [0.6.2] - 2026-12-10
+
+### Added
+
+- Added an Updates page entry point for Platform Admins to find and start application updates.
+
+### Fixed
+
+- Dashboard summaries retain known metric values when some clusters have missing data and report metric coverage.
+- Empty or failed Insights snapshots no longer hide available storage metrics or VM inventory counts.
+
+### Changed
+
+- Release builds publish both versioned and `latest` GHCR image tags; the updater applies `latest` and records the release SemVer.
+
 ## [0.6.1] - 2026-12-10
 
 ### Added

@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - '*'
   workflow_dispatch:
     inputs:
       release_version:
@@ -17,7 +15,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-main
   cancel-in-progress: false
 
 jobs:
@@ -25,6 +23,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Require main as release source
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Releases must be published from main, not from a tag or another branch." >&2
+          exit 1
       - name: Select release version
         id: release
         env:
@@ -49,8 +52,6 @@ jobs:
               echo "should_publish=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            release_version="$GITHUB_REF_NAME"
           fi
 
           if [[ -z "$release_version" ]]; then
@@ -73,7 +74,7 @@ jobs:
 
           version = os.environ["RELEASE_VERSION"]
           if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-              raise SystemExit("Release tags must be the exact SemVer version from CHANGELOG.md (for example 0.6.1).")
+              raise SystemExit("Release tags must be the exact SemVer version from CHANGELOG.md (for example 0.6.2).")
 
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
           headings = list(re.finditer(r"^## \[(\d+\.\d+\.\d+)\](?:\s+-\s+.*)?$", changelog, re.MULTILINE))
@@ -155,7 +156,9 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/buzzict/azure-local-dashboard:${{ steps.release.outputs.version }}
+          tags: |
+            ghcr.io/buzzict/azure-local-dashboard:${{ steps.release.outputs.version }}
+            ghcr.io/buzzict/azure-local-dashboard:latest
       - name: Publish GitHub release
         if: steps.release.outputs.should_publish == 'true'
         env:
