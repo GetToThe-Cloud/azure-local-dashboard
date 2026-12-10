@@ -4,6 +4,21 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-10
+
+### Added
+
+- Read-only Azure Local VM inventory with cluster, resource-group, location, and provisioning-state details.
+
+### Fixed
+
+- Storage summaries include paired per-volume metrics when cluster-level metrics are unavailable.
+- Storage trends display per-cluster history when fleet measurement timestamps do not align.
+
+### Changed
+
+- Updated frontend, backend, infrastructure, and deployment metadata to version 0.6.1.
+
 ## [0.6.0] - 2026-12-10
 
 ### Added

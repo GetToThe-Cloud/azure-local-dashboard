@@ -512,6 +512,13 @@ def create_app(
             )
             for status in ("healthy", "warning", "critical", "unknown")
         }
+        vm_counts = []
+        for item in clusters:
+            vm_count = item.get("vm_count")
+            if item.get("vm_inventory_status") == "available":
+                virtual_machines = item.get("virtual_machines")
+                vm_count = len(virtual_machines) if isinstance(virtual_machines, list) else None
+            vm_counts.append(vm_count)
         return {
             "generated_at": summary.get("generated_at"),
             "last_successful_collection": summary.get("last_successful_collection"),
@@ -528,7 +535,7 @@ def create_app(
                 cluster_monitoring_state(item, config.collector_interval_minutes) == "stale"
                 for item in clusters
             ),
-            "total_vms": sum_nullable(item.get("vm_count") for item in clusters),
+            "total_vms": sum_nullable(vm_counts),
             "running_vms": sum_nullable(item.get("running_vm_count") for item in clusters),
             "stopped_vms": sum_nullable(item.get("stopped_vm_count") for item in clusters),
             "total_storage_bytes": total_storage_bytes,

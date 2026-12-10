@@ -229,6 +229,31 @@ def test_dashboard_uses_api_metrics_and_marks_clusters_stale_after_two_intervals
     assert dashboard["clusters"][1]["volumes"][0]["used_percent"] is None
 
 
+def test_dashboard_prefers_vm_inventory_count_when_available(client: TestClient) -> None:
+    bootstrap_admin(client)
+    client.app.state.monitoring_store.summary["clusters"] = [
+        {
+            "id": (
+                "/subscriptions/one/resourceGroups/rg/providers/"
+                "Microsoft.AzureStackHCI/clusters/current"
+            ),
+            "name": "current",
+            "subscription_id": "one",
+            "resource_group": "rg",
+            "health_status": "healthy",
+            "last_collected_at": datetime.now(UTC).isoformat(),
+            "latest_metrics": {},
+            "vm_count": 9,
+            "virtual_machines": [{"id": "vm-1"}, {"id": "vm-2"}],
+            "vm_inventory_status": "available",
+        }
+    ]
+
+    dashboard = client.get("/api/dashboard").json()
+
+    assert dashboard["total_vms"] == 2
+
+
 def test_update_aggregate_remains_unknown_when_any_accessible_cluster_is_unknown(
     client: TestClient,
 ) -> None:

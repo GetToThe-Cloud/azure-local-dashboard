@@ -171,6 +171,49 @@ def test_cluster_summary_normalizes_azure_monitor_storage_metric_names() -> None
     assert cluster["used_storage_bytes"] == 600
 
 
+def test_cluster_summary_aggregates_volume_dimensioned_storage_metrics() -> None:
+    timestamp = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    rows = [
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Total",
+            "value": 1000,
+            "dimensions_json": '{"Volume":"vol-1"}',
+        },
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Available",
+            "value": 400,
+            "dimensions_json": '{"Volume":"vol-1"}',
+        },
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Total",
+            "value": 2000,
+            "dimensions_json": '{"Volume":"vol-2"}',
+        },
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Available",
+            "value": 500,
+            "dimensions_json": '{"Volume":"vol-2"}',
+        },
+    ]
+
+    cluster = summarize_cluster(
+        {
+            "id": "/subscriptions/sub/clusters/c1",
+            "name": "c1",
+        },
+        None,
+        {},
+        storage_rows=rows,
+    )
+
+    assert cluster["total_storage_bytes"] == 3000
+    assert cluster["used_storage_bytes"] == 2100
+
+
 def test_blob_partition_date_is_parsed_without_scanning_other_clusters() -> None:
     path = "cluster=abc/year=2026/month=12/day=08/metrics-20261208T120000Z.parquet"
     assert parquet_blob_date(path).isoformat() == "2026-12-08"

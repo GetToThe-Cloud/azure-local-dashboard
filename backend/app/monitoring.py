@@ -267,9 +267,13 @@ def summarize_cluster(
     last_collected_at: str | None,
     latest_metrics: dict[str, dict[str, Any]],
     latest_metric_series: list[dict[str, Any]] | None = None,
+    storage_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Keep unknown values explicit; ARM resource shape alone does not prove health."""
-    total_storage_bytes, used_storage_bytes = storage_values_from_metrics(latest_metrics)
+    total_storage_bytes, used_storage_bytes = storage_values_from_metrics(
+        latest_metrics,
+        storage_rows,
+    )
     return {
         "id": resource["id"],
         "name": resource["name"],
@@ -306,12 +310,16 @@ def summarize_cluster(
         "nodes": [],
         "volumes": [],
         "vm_states": None,
+        "virtual_machines": resource.get("virtual_machines", []),
+        "vm_inventory_status": resource.get("vm_inventory_status", "unavailable"),
+        "vm_inventory_checked_at": resource.get("vm_inventory_checked_at"),
         "insights_metrics": None,
     }
 
 
 def storage_values_from_metrics(
     latest_metrics: dict[str, dict[str, Any]],
+    storage_rows: list[dict[str, Any]] | None = None,
 ) -> tuple[int | float | None, int | float | None]:
     values = {
         name.casefold(): item.get("value")
@@ -321,16 +329,34 @@ def storage_values_from_metrics(
     total = values.get("volume size total")
     available = values.get("volume size available")
     if (
-        type(total) not in (int, float)
-        or type(available) not in (int, float)
-        or not math.isfinite(total)
-        or not math.isfinite(available)
-        or total < 0
-        or available < 0
-        or available > total
+        type(total) in (int, float)
+        and type(available) in (int, float)
+        and math.isfinite(total)
+        and math.isfinite(available)
+        and total >= 0
+        and available >= 0
+        and available <= total
     ):
-        return None, None
-    return total, total - available
+        return total, total - available
+
+    if storage_rows:
+        for point in reversed(build_storage_history("", "", storage_rows)):
+            used = point["used_bytes"]
+            total = point["total_bytes"]
+            if _valid_storage_values(used, total):
+                return total, used
+    return None, None
+
+
+def _valid_storage_values(used: Any, total: Any) -> bool:
+    return (
+        type(used) in (int, float)
+        and type(total) in (int, float)
+        and math.isfinite(used)
+        and math.isfinite(total)
+        and used >= 0
+        and total >= used
+    )
 
 
 def last_metric_values(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:

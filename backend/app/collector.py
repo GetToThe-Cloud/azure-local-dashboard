@@ -153,6 +153,88 @@ def discover_cluster_nodes(
     return nodes_by_cluster
 
 
+def discover_cluster_virtual_machines(
+    client: ResourceGraphClient,
+    subscriptions: tuple[str, ...],
+    cluster_resources: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    cluster_ids = [
+        resource["id"]
+        for resource in cluster_resources
+        if isinstance(resource.get("id"), str)
+    ]
+    virtual_machines: dict[str, list[dict[str, Any]]] = {
+        cluster_id.casefold(): [] for cluster_id in cluster_ids
+    }
+    if not cluster_ids:
+        return virtual_machines
+
+    resource_literals = ", ".join(
+        "'" + cluster_id.replace("'", "''") + "'" for cluster_id in cluster_ids
+    )
+    request = QueryRequest(
+        subscriptions=list(subscriptions),
+        query=f"""
+        Resources
+        | where type contains 'microsoft.azurestackhci/virtualmachineinstances'
+        | extend vmResourceId = substring(
+            tolower(id),
+            0,
+            indexof(tolower(id), '/providers/microsoft.azurestackhci/virtualmachineinstances/')
+        )
+        | extend provisioningState = tostring(properties.provisioningState)
+        | join kind=inner (
+            Resources
+            | where type =~ 'microsoft.hybridcompute/machines'
+            | where kind =~ 'HCI'
+            | extend clusterId = tolower(tostring(properties.parentClusterResourceId))
+            | where clusterId in~ ({resource_literals})
+            | project
+                vmResourceId = tolower(id),
+                vmName = name,
+                vmResourceGroup = resourceGroup,
+                vmLocation = location,
+                clusterId
+        ) on vmResourceId
+        | project vmResourceId, vmName, vmResourceGroup, vmLocation, provisioningState, clusterId
+        """,
+        options=QueryRequestOptions(top=1000),
+    )
+    while True:
+        result = client.resources(request)
+        for item in result.data:
+            cluster_id = item.get("clusterId")
+            vm_id = item.get("vmResourceId")
+            vm_name = item.get("vmName")
+            if (
+                not isinstance(cluster_id, str)
+                or not isinstance(vm_id, str)
+                or not isinstance(vm_name, str)
+                or cluster_id.casefold() not in virtual_machines
+            ):
+                continue
+            virtual_machines[cluster_id.casefold()].append(
+                {
+                    "id": vm_id,
+                    "name": vm_name,
+                    "resource_group": _optional_string(item.get("vmResourceGroup")),
+                    "location": _optional_string(item.get("vmLocation")),
+                    "provisioning_state": _optional_string(item.get("provisioningState")),
+                }
+            )
+        if not result.skip_token:
+            break
+        request.options.skip_token = result.skip_token
+
+    for machines in virtual_machines.values():
+        machines.sort(key=lambda machine: (machine["name"].casefold(), machine["id"].casefold()))
+    return virtual_machines
+
+
+def _optional_string(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
 def checkpoint_window(
     repository: StateRepository,
     cluster_id: str,
@@ -288,12 +370,35 @@ def _collect_under_lease(
     credential = DefaultAzureCredential(exclude_interactive_browser_credential=True)
     resource_graph = ResourceGraphClient(credential)
     resources = discover_clusters(resource_graph, config.subscriptions)
+    try:
+        virtual_machines_by_cluster = discover_cluster_virtual_machines(
+            resource_graph,
+            config.subscriptions,
+            resources,
+        )
+        vm_inventory_error = None
+        vm_inventory_checked_at = isoformat(datetime.now(UTC))
+    except AzureError as error:
+        virtual_machines_by_cluster = None
+        vm_inventory_error = (
+            getattr(getattr(error, "error", None), "code", None)
+            or error.__class__.__name__
+        )
+        vm_inventory_checked_at = None
+        logger.error("VM inventory collection failed: %s", vm_inventory_error)
     nodes_by_cluster = (
         discover_cluster_nodes(resource_graph, config.subscriptions, resources)
         if config.log_analytics_workspaces
         else {}
     )
     for resource in resources:
+        if virtual_machines_by_cluster is not None:
+            resource["virtual_machines"] = virtual_machines_by_cluster.get(
+                str(resource["id"]).casefold(),
+                [],
+            )
+            resource["vm_inventory_status"] = "available"
+            resource["vm_inventory_checked_at"] = vm_inventory_checked_at
         resource["arc_node_resource_ids"] = nodes_by_cluster.get(
             str(resource["id"]).casefold(),
             [],
@@ -346,6 +451,7 @@ def _collect_under_lease(
                     isoformat(end),
                     last_metric_values(rows),
                     latest_metric_series(rows),
+                    storage_rows=rows,
                 )
                 if config.log_analytics_workspaces:
                     preserve_previous_insights(cluster_summary, previous_cluster)
@@ -385,6 +491,24 @@ def _collect_under_lease(
                     cluster_summary["update_collection_status"] = status
                     cluster_summary["update_collection_error"] = code
                     update_failures.append({"cluster_id": cluster_id, "error": code})
+            if virtual_machines_by_cluster is None:
+                cluster_summary["virtual_machines"] = previous_cluster.get(
+                    "virtual_machines",
+                    [],
+                )
+                cluster_summary["vm_inventory_status"] = "collection_failed"
+                cluster_summary["vm_inventory_checked_at"] = previous_cluster.get(
+                    "vm_inventory_checked_at"
+                )
+            else:
+                cluster_summary.update(
+                    {
+                        "virtual_machines": resource["virtual_machines"],
+                        "vm_inventory_status": "available",
+                        "vm_inventory_checked_at": vm_inventory_checked_at,
+                        "vm_count": len(resource["virtual_machines"]),
+                    }
+                )
             clusters.append(cluster_summary)
     finally:
         update_client.close()

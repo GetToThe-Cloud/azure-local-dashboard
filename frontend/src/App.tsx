@@ -30,6 +30,7 @@ import {
 } from 'lucide-react'
 import {
   CartesianGrid,
+  Legend,
   Line,
   LineChart,
   ResponsiveContainer,
@@ -42,6 +43,7 @@ import { t } from './i18n'
 import './App.css'
 
 const DocumentationPage = lazy(() => import('./DocumentationPage'))
+const STORAGE_CHART_COLORS = ['var(--accent)', 'var(--accent2)', 'var(--ok)', 'var(--violet)', 'var(--warn)']
 
 type Role = 'Platform Admin' | 'Operations Admin' | 'Operator' | 'Viewer'
 
@@ -90,6 +92,14 @@ type VolumeSnapshot = {
 }
 
 type VmStates = Record<string, number>
+
+type VirtualMachine = {
+  id: string
+  name: string
+  resource_group: string | null
+  location: string | null
+  provisioning_state: string | null
+}
 
 type InsightsMetrics = {
   cpu_usage_percent: number | null
@@ -167,6 +177,9 @@ type Cluster = {
   nodes?: NodeSnapshot[]
   volumes?: VolumeSnapshot[]
   vm_states?: VmStates | null
+  virtual_machines?: VirtualMachine[]
+  vm_inventory_status?: string
+  vm_inventory_checked_at?: string | null
   insights_metrics?: InsightsMetrics | null
 }
 
@@ -1357,11 +1370,32 @@ export function TrendChart({
   onPoint: (timestamp: string) => void
 }) {
   const points = result?.points ?? []
-  const hasData = points.some((point) => point.used_bytes !== null || point.total_bytes !== null)
+  const clusterSeries = (result?.clusters ?? []).filter((cluster) =>
+    cluster.points.some((point) => point.used_bytes !== null || point.total_bytes !== null),
+  )
+  const chartRows = new Map<
+    string,
+    { timestamp: string; [key: string]: string | number | null }
+  >()
+  clusterSeries.forEach((cluster, index) => {
+    for (const point of cluster.points) {
+      const row = chartRows.get(point.timestamp) ?? { timestamp: point.timestamp }
+      row[`used_${index}`] = point.used_bytes
+      row[`total_${index}`] = point.total_bytes
+      chartRows.set(point.timestamp, row)
+    }
+  })
+  const chartPoints = clusterSeries.length
+    ? [...chartRows.values()].sort((first, second) =>
+      String(first.timestamp).localeCompare(String(second.timestamp)),
+    )
+    : points
+  const hasData = clusterSeries.length > 0
+    || points.some((point) => point.used_bytes !== null || point.total_bytes !== null)
   return (
     <section className="detail-panel chart-panel storage-trend-panel">
       <div className="panel-title-row">
-        <div><h2>Storage trend</h2><p>Used vs. total capacity from aligned Azure Monitor measurements.</p></div>
+        <div><h2>Storage trend</h2><p>Per-cluster capacity from Azure Monitor measurements.</p></div>
       </div>
       {result?.status === 'partial' && (
         <div className="warning-banner" role="status">
@@ -1381,7 +1415,7 @@ export function TrendChart({
           <div className="chart-wrap" role="img" aria-label="Storage capacity and used bytes over time">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart
-                data={points}
+                data={chartPoints}
                 onClick={(state) => {
                   if (typeof state.activeLabel === 'string') onPoint(state.activeLabel)
                 }}
@@ -1389,34 +1423,64 @@ export function TrendChart({
                 <CartesianGrid strokeDasharray="3 5" vertical={false} stroke="var(--chart-grid)" />
                 <XAxis dataKey="timestamp" tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 9 }} tickFormatter={(value: string) => formatChartTime(value)} />
                 <YAxis tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 9 }} tickFormatter={(value: number) => formatOptionalBytes(value)} />
+                <Legend verticalAlign="bottom" height={28} wrapperStyle={{ fontSize: 10 }} />
                 <Tooltip
                   contentStyle={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 9, color: 'var(--text)' }}
                   labelFormatter={(value) => formatDate(String(value))}
                   formatter={(value, name) => [value === null || value === undefined ? '—' : formatOptionalBytes(Number(value)), String(name)]}
                 />
-                <Line
-                  dataKey="used_bytes"
-                  name="Used"
-                  stroke="var(--accent)"
-                  strokeWidth={2}
-                  dot={{ r: 2 }}
-                  connectNulls={false}
-                  activeDot={{ r: 4 }}
-                />
-                <Line
-                  dataKey="total_bytes"
-                  name="Capacity"
-                  stroke="var(--accent2)"
-                  strokeWidth={2}
-                  dot={{ r: 2 }}
-                  connectNulls={false}
-                  activeDot={{ r: 4 }}
-                />
+                {clusterSeries.length ? clusterSeries.flatMap((cluster, index) => {
+                  const color = STORAGE_CHART_COLORS[index % STORAGE_CHART_COLORS.length]
+                  return [
+                    <Line
+                      key={`${cluster.cluster_id}-used`}
+                      dataKey={`used_${index}`}
+                      name={`${cluster.cluster_name} used`}
+                      stroke={color}
+                      strokeWidth={2}
+                      dot={{ r: 2 }}
+                      connectNulls={false}
+                      activeDot={{ r: 4 }}
+                    />,
+                    <Line
+                      key={`${cluster.cluster_id}-total`}
+                      dataKey={`total_${index}`}
+                      name={`${cluster.cluster_name} capacity`}
+                      stroke={color}
+                      strokeDasharray="4 4"
+                      strokeWidth={2}
+                      dot={{ r: 2 }}
+                      connectNulls={false}
+                      activeDot={{ r: 4 }}
+                    />,
+                  ]
+                }) : (
+                  <>
+                    <Line
+                      dataKey="used_bytes"
+                      name="Used"
+                      stroke="var(--accent)"
+                      strokeWidth={2}
+                      dot={{ r: 2 }}
+                      connectNulls={false}
+                      activeDot={{ r: 4 }}
+                    />
+                    <Line
+                      dataKey="total_bytes"
+                      name="Capacity"
+                      stroke="var(--accent2)"
+                      strokeWidth={2}
+                      dot={{ r: 2 }}
+                      connectNulls={false}
+                      activeDot={{ r: 4 }}
+                    />
+                  </>
+                )}
               </LineChart>
             </ResponsiveContainer>
           </div>
           <div className="sr-only" aria-label="Storage trend data points">
-            {points.map((point) => (
+            {chartPoints.map((point) => (
               <button key={point.timestamp} onClick={() => onPoint(point.timestamp)}>
                 Open storage view at {formatDate(point.timestamp)}
               </button>
@@ -2019,7 +2083,7 @@ function ClusterDetail({
                       : 'Live Azure connectivity is unknown.'}
             />
             <DetailCard icon={<Server size={17} />} label="Nodes" value={formatOptional(cluster.node_count)} note={hasInsightsSnapshot ? `Reported by event 3000 · ${snapshotTimestampLabel(cluster.insights_event_timestamps?.['3000'], collectionIntervalMinutes)}` : 'Not collected yet: Azure Local Insights is unavailable.'} />
-            <DetailCard icon={<Cpu size={17} />} label="Virtual machines" value={formatOptional(cluster.vm_count)} note={`${formatOptional(cluster.running_vm_count)} running · ${cluster.vm_states ? 'Aggregated state from event 3003; no VM inventory.' : 'VM state counts are unavailable.'}`} />
+            <DetailCard icon={<Cpu size={17} />} label="Virtual machines" value={formatOptional(cluster.vm_count)} note={`${formatOptional(cluster.running_vm_count)} running · ${cluster.vm_inventory_status === 'available' ? 'Inventory from Azure Resource Graph.' : cluster.vm_states ? 'Aggregated state from event 3003.' : 'VM state counts are unavailable.'}`} />
             <DetailCard icon={<HardDrive size={17} />} label="Storage used" value={formatOptionalBytes(cluster.used_storage_bytes)} note={hasInsightsSnapshot ? `Reported by Insights · ${snapshotTimestampLabel(cluster.insights_event_timestamps?.['3002'], collectionIntervalMinutes)}` : 'Unavailable: no capacity metric in Log Analytics.'} />
           </div>
           <div className="detail-panel">
@@ -2136,8 +2200,38 @@ function ClusterDetail({
           )}
         </TabsContent>
         <TabsContent value="vms">
+          <div className="inventory-panels">
+            {cluster.vm_inventory_status === 'collection_failed' && (
+              <div className="warning-banner" role="status">
+                <AlertTriangle size={16} /><span>The latest VM inventory query failed; previously collected records may be stale.</span>
+              </div>
+            )}
+            {cluster.virtual_machines?.length ? (
+              <div className="detail-panel inventory-table vm-inventory-table">
+                <div className="panel-title-row"><div><h2>VM inventory</h2><p>{cluster.virtual_machines.length} VM{cluster.virtual_machines.length === 1 ? '' : 's'} reported for this cluster.</p></div></div>
+                <div className="inventory-row inventory-heading vm-cluster-row">
+                  <span>Virtual machine</span><span>Resource group</span><span>Location</span><span>Provisioning state</span>
+                </div>
+                {cluster.virtual_machines.map((virtualMachine) => (
+                  <div className="inventory-row vm-cluster-row" key={virtualMachine.id}>
+                    <span>{virtualMachine.name}</span>
+                    <span>{virtualMachine.resource_group ?? 'Unavailable'}</span>
+                    <span>{virtualMachine.location ?? 'Unavailable'}</span>
+                    <span>{virtualMachine.provisioning_state ?? 'Unavailable'}</span>
+                  </div>
+                ))}
+                <DataFreshness source="Azure Resource Graph · Azure Local VM instances" timestamp={cluster.vm_inventory_checked_at ?? null} intervalMinutes={collectionIntervalMinutes} />
+              </div>
+            ) : (
+              <div className="detail-panel">
+                {cluster.vm_inventory_status === 'available'
+                  ? <EmptyState title="No VMs found" reason="Azure Resource Graph returned no VM instances for this cluster." />
+                  : <EmptyState title="VM inventory unavailable" reason={cluster.vm_inventory_status === 'collection_failed' ? 'The latest Resource Graph query failed and no previous VM records are available.' : 'The collector has not completed an Azure Resource Graph inventory for this cluster.'} />}
+              </div>
+            )}
+          </div>
           <div className="detail-panel">
-            <div className="panel-title-row"><div><h2>VM states</h2><p>Aggregated counts from event 3003; individual VM inventory is not provided.</p></div></div>
+            <div className="panel-title-row"><div><h2>VM states</h2><p>Aggregated counts from Azure Local Insights event 3003.</p></div></div>
             {cluster.vm_states ? (
               <div className="state-counts">
                 {Object.entries(cluster.vm_states).map(([state, count]) => (
@@ -2146,7 +2240,7 @@ function ClusterDetail({
                   </button>
                 ))}
               </div>
-            ) : <EmptyState title="VM status unavailable" reason="Not collected yet: event 3003 is missing. Individual VM inventory is not available." />}
+            ) : <EmptyState title="VM state counts unavailable" reason="Not collected yet: Azure Local Insights event 3003 is missing." />}
             <DataFreshness source="Azure Local Insights · event 3003" timestamp={cluster.insights_event_timestamps?.['3003'] ?? null} intervalMinutes={collectionIntervalMinutes} />
           </div>
         </TabsContent>
@@ -2760,16 +2854,14 @@ function UnavailablePage({
   }
   if (path === '/vms') {
     return (
-      <section className="page-section">
-        <div className="page-heading"><div><div className="eyebrow">INVENTORY</div><h1>Virtual machines</h1><p className="page-subtitle">The current API reports only aggregated VM states.</p></div></div>
-        <div className="detail-grid">
-          <DetailCard icon={<Cpu size={17} />} label="Total" value={formatOptional(data.total_vms)} note={data.total_vms === null ? 'Not collected yet' : 'Aggregated across accessible clusters.'} />
-          <DetailCard icon={<CheckCircle2 size={17} />} label="Running" value={formatOptional(data.running_vms)} note={data.running_vms === null ? 'Not collected yet' : 'Reported running VM states.'} />
-          <DetailCard icon={<CircleHelp size={17} />} label="Stopped" value={formatOptional(data.stopped_vms)} note={data.stopped_vms === null ? 'Not collected yet' : 'Reported stopped VM states.'} />
-        </div>
-        <EmptyState title="Individual VM inventory unavailable" reason="The API does not provide VM records, host nodes, or per-VM resource groups. Only totals from Azure Local Insights are shown." action="View clusters" onAction={() => onOpenRoute('/clusters')} />
-        <DataFreshness source="Azure Local Insights · event 3003" timestamp={data.last_successful_collection} intervalMinutes={data.collection_interval_minutes} />
-      </section>
+      <VirtualMachinesOverview
+        clusters={data.clusters}
+        totalVms={data.total_vms}
+        runningVms={data.running_vms}
+        stoppedVms={data.stopped_vms}
+        intervalMinutes={data.collection_interval_minutes}
+        onOpenRoute={onOpenRoute}
+      />
     )
   }
   if (path === '/storage') {
@@ -2818,6 +2910,99 @@ function UnavailablePage({
     )
   }
   return <EmptyState title="Page not found" reason="This route does not exist." action="Go to overview" onAction={() => onOpenRoute('/')} />
+}
+
+type VmInventoryCluster = Pick<Cluster, 'id' | 'name'> & {
+  virtual_machines?: VirtualMachine[]
+  vm_inventory_status?: string
+  vm_inventory_checked_at?: string | null
+}
+
+export function VirtualMachinesOverview({
+  clusters,
+  totalVms,
+  runningVms,
+  stoppedVms,
+  intervalMinutes,
+  onOpenRoute,
+}: {
+  clusters: VmInventoryCluster[]
+  totalVms: number | null
+  runningVms: number | null
+  stoppedVms: number | null
+  intervalMinutes: number
+  onOpenRoute: (path: string) => void
+}) {
+  const inventoryComplete = clusters.length > 0
+    && clusters.every((cluster) => cluster.vm_inventory_status === 'available')
+  const failedInventoryClusters = clusters.filter(
+    (cluster) => cluster.vm_inventory_status === 'collection_failed',
+  ).length
+  const inventory = clusters.flatMap((cluster) =>
+    (cluster.virtual_machines ?? []).map((virtualMachine) => ({ cluster, virtualMachine })),
+  )
+  const inventoryTimestamps = clusters
+    .map((cluster) => cluster.vm_inventory_checked_at)
+    .filter((timestamp): timestamp is string => Boolean(timestamp))
+    .sort()
+  const latestInventoryAt = inventoryTimestamps[inventoryTimestamps.length - 1] ?? null
+
+  return (
+    <section className="page-section">
+      <div className="page-heading"><div><div className="eyebrow">INVENTORY</div><h1>Virtual machines</h1><p className="page-subtitle">Azure Local VM instances across accessible clusters.</p></div></div>
+      <div className="detail-grid">
+        <DetailCard icon={<Cpu size={17} />} label="Total" value={formatOptional(totalVms)} note={inventoryComplete ? 'Azure Resource Graph inventory.' : totalVms === null ? 'Not collected yet' : 'Aggregated Azure Local state count.'} />
+        <DetailCard icon={<CheckCircle2 size={17} />} label="Running" value={formatOptional(runningVms)} note={runningVms === null ? 'State counts not collected yet' : 'Reported by Azure Local Insights.'} />
+        <DetailCard icon={<CircleHelp size={17} />} label="Stopped" value={formatOptional(stoppedVms)} note={stoppedVms === null ? 'State counts not collected yet' : 'Reported by Azure Local Insights.'} />
+      </div>
+      {!inventoryComplete && clusters.length > 0 && (
+        <div className="warning-banner" role="status">
+          <AlertTriangle size={16} /><span>
+            {failedInventoryClusters > 0
+              ? `VM inventory collection failed for ${failedInventoryClusters} accessible cluster${failedInventoryClusters === 1 ? '' : 's'}; displayed results may be stale.`
+              : 'VM inventory has not been collected successfully for every accessible cluster.'}
+          </span>
+        </div>
+      )}
+      {inventory.length ? (
+        <div className="detail-panel inventory-table vm-inventory-table">
+          <div className="panel-title-row"><div><h2>VM inventory</h2><p>{inventory.length} VM{inventory.length === 1 ? '' : 's'} reported across accessible clusters.</p></div></div>
+          <div className="inventory-row inventory-heading vm-inventory-row">
+            <span>Virtual machine</span><span>Cluster</span><span>Resource group</span><span>Location</span><span>Provisioning state</span><span />
+          </div>
+          {inventory.map(({ cluster, virtualMachine }) => (
+            <button
+              className="inventory-row inventory-row-button vm-inventory-row"
+              key={virtualMachine.id}
+              aria-label={`Open ${virtualMachine.name} in ${cluster.name} cluster details`}
+              onClick={() => onOpenRoute(`/clusters/${encodeURIComponent(cluster.id)}?tab=vms`)}
+            >
+              <span>{virtualMachine.name}</span>
+              <span>{cluster.name}</span>
+              <span>{virtualMachine.resource_group ?? 'Unavailable'}</span>
+              <span>{virtualMachine.location ?? 'Unavailable'}</span>
+              <span>{virtualMachine.provisioning_state ?? 'Unavailable'}</span>
+              <ChevronRight size={14} />
+            </button>
+          ))}
+        </div>
+      ) : clusters.length === 0 ? (
+        <EmptyState title="No accessible clusters" reason="No Azure Local clusters are available to this account." action="View clusters" onAction={() => onOpenRoute('/clusters')} />
+      ) : inventoryComplete ? (
+        <EmptyState title="No VMs found" reason="Azure Resource Graph returned no VM instances for the accessible clusters." action="View clusters" onAction={() => onOpenRoute('/clusters')} />
+      ) : (
+        <EmptyState
+          title="VM inventory unavailable"
+          reason={failedInventoryClusters > 0
+            ? 'The latest Azure Resource Graph query failed and no previous inventory is available.'
+            : 'The collector has not completed an Azure Resource Graph inventory for the accessible clusters.'}
+          action="View clusters"
+          onAction={() => onOpenRoute('/clusters')}
+        />
+      )}
+      <DataFreshness source="Azure Resource Graph · Azure Local VM instances" timestamp={latestInventoryAt} intervalMinutes={intervalMinutes} />
+    </section>
+  )
 }
 
 export function UpdatesOverview({

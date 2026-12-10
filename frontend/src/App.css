@@ -371,6 +371,8 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
 .inventory-row .health-badge { width: max-content; }
 .inventory-row-button { width: 100%; background: transparent; border: 0; border-block-start: 1px solid var(--line); }
 .inventory-row-button:hover { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.vm-inventory-row { min-width: 960px; grid-template-columns: 1.1fr .9fr 1.1fr .7fr .9fr 18px; }
+.vm-cluster-row { min-width: 720px; grid-template-columns: 1.2fr 1.2fr 1fr 1fr; }
 .event-table-row { min-width: 930px; grid-template-columns: .65fr .9fr .9fr .7fr 2fr .9fr; }
 .event-table-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .event-table-row .event-message { white-space: normal; }

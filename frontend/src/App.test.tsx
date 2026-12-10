@@ -20,6 +20,7 @@ import {
   TrendChart,
   UpdateBadge,
   UpdatesOverview,
+  VirtualMachinesOverview,
 } from './App'
 
 describe('dashboard components', () => {
@@ -254,6 +255,111 @@ describe('dashboard components', () => {
     expect(screen.getByRole('status')).toHaveTextContent('Measurements are missing')
     fireEvent.click(screen.getByRole('button', { name: /Open storage view at/ }))
     expect(onPoint).toHaveBeenCalledWith(timestamp)
+  })
+
+  it('plots per-cluster storage when fleet measurements do not align', () => {
+    const timestamp = '2026-12-08T10:00:00Z'
+    render(
+      <TrendChart
+        result={{
+          status: 'partial',
+          source: 'Azure Monitor Metrics',
+          queried_at: new Date().toISOString(),
+          start: '2026-12-08T09:00:00Z',
+          end: timestamp,
+          expected_clusters: 2,
+          clusters: [{
+            cluster_id: '/clusters/one',
+            cluster_name: 'cluster-one',
+            points: [{
+              timestamp,
+              used_bytes: 100,
+              total_bytes: 200,
+              used_percent: 50,
+            }],
+          }],
+          points: [{
+            timestamp,
+            used_bytes: null,
+            total_bytes: null,
+            used_percent: null,
+            available_clusters: 1,
+            expected_clusters: 2,
+          }],
+          warnings: ['Measurements are missing or not time-aligned across clusters'],
+          reason: 'No aligned storage measurements were found in this time range',
+        }}
+        loading={false}
+        error={undefined}
+        intervalMinutes={5}
+        onRetry={() => undefined}
+        onPoint={() => undefined}
+      />,
+    )
+
+    expect(screen.getByRole('img', { name: 'Storage capacity and used bytes over time' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Open storage view at/ })).toBeInTheDocument()
+    expect(screen.queryByText('No aligned storage measurements were found in this time range')).not.toBeInTheDocument()
+  })
+
+  it('renders Azure Local VM inventory with cluster context and navigation', () => {
+    const onOpenRoute = vi.fn()
+    render(
+      <VirtualMachinesOverview
+        clusters={[{
+          id: '/subscriptions/test/clusters/cluster-a',
+          name: 'Cluster A',
+          vm_inventory_status: 'available',
+          vm_inventory_checked_at: '2026-12-08T10:00:00Z',
+          virtual_machines: [{
+            id: '/subscriptions/test/resourceGroups/vms/providers/Microsoft.HybridCompute/machines/vm-01',
+            name: 'vm-01',
+            resource_group: 'vm-workloads',
+            location: 'westeurope',
+            provisioning_state: 'Succeeded',
+          }],
+        }]}
+        totalVms={1}
+        runningVms={null}
+        stoppedVms={null}
+        intervalMinutes={5}
+        onOpenRoute={onOpenRoute}
+      />,
+    )
+
+    expect(screen.getByText('vm-01')).toBeInTheDocument()
+    expect(screen.getByText('Cluster A')).toBeInTheDocument()
+    expect(screen.getByText('vm-workloads')).toBeInTheDocument()
+    expect(screen.getByText('Succeeded')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Open vm-01 in Cluster A cluster details' }))
+    expect(onOpenRoute).toHaveBeenCalledWith(expect.stringContaining('?tab=vms'))
+  })
+
+  it('warns when VM inventory collection fails while retaining previous results', () => {
+    render(
+      <VirtualMachinesOverview
+        clusters={[{
+          id: '/subscriptions/test/clusters/cluster-a',
+          name: 'Cluster A',
+          vm_inventory_status: 'collection_failed',
+          virtual_machines: [{
+            id: '/subscriptions/test/resourceGroups/vms/providers/Microsoft.HybridCompute/machines/vm-01',
+            name: 'vm-01',
+            resource_group: 'vm-workloads',
+            location: 'westeurope',
+            provisioning_state: 'Succeeded',
+          }],
+        }]}
+        totalVms={1}
+        runningVms={null}
+        stoppedVms={null}
+        intervalMinutes={5}
+        onOpenRoute={() => undefined}
+      />,
+    )
+
+    expect(screen.getByText(/VM inventory collection failed for 1 accessible cluster/)).toBeInTheDocument()
+    expect(screen.getByText('vm-01')).toBeInTheDocument()
   })
 
   it('shows a real storage-history error with a working retry action', () => {

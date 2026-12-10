@@ -9,6 +9,7 @@ from azure.mgmt.resourcegraph.models import QueryRequest
 from app.collector import (
     _collect_insights,
     discover_cluster_nodes,
+    discover_cluster_virtual_machines,
     discover_clusters,
     preserve_previous_insights,
     preserve_previous_updates,
@@ -96,6 +97,101 @@ def test_cluster_node_discovery_uses_parent_relationship_and_paginates() -> None
     assert "properties.parentClusterResourceId" in client.requests[0].query
     assert cluster_a in client.requests[0].query
     assert client.requests[1].options.skip_token == "next-page"
+
+
+def test_vm_discovery_joins_instance_custom_location_to_cluster_and_paginates() -> None:
+    cluster_a = "/subscriptions/test/clusters/cluster-a"
+    cluster_b = "/subscriptions/test/clusters/cluster-b"
+
+    class FakeResourceGraphClient:
+        def __init__(self) -> None:
+            self.requests = []
+
+        def resources(self, request: QueryRequest) -> SimpleNamespace:
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                return SimpleNamespace(
+                    data=[
+                        {
+                            "clusterId": cluster_a.upper(),
+                            "vmResourceId": (
+                                "/subscriptions/test/resourceGroups/vms/providers/"
+                                "Microsoft.HybridCompute/machines/vm-01"
+                            ),
+                            "vmName": "vm-01",
+                            "vmResourceGroup": "vms",
+                            "vmLocation": "westeurope",
+                            "provisioningState": "Succeeded",
+                        },
+                        {
+                            "clusterId": "/subscriptions/test/clusters/unmonitored",
+                            "vmResourceId": "/unmonitored/vm",
+                            "vmName": "hidden-vm",
+                        },
+                    ],
+                    skip_token="next-page",
+                )
+            return SimpleNamespace(
+                data=[
+                    {
+                        "clusterId": cluster_b,
+                        "vmResourceId": "/subscriptions/test/vm-02",
+                        "vmName": "vm-02",
+                        "vmResourceGroup": "vms-b",
+                        "vmLocation": "eastus",
+                        "provisioningState": "Succeeded",
+                    }
+                ],
+                skip_token=None,
+            )
+
+    client = FakeResourceGraphClient()
+    virtual_machines = discover_cluster_virtual_machines(
+        client,  # type: ignore[arg-type]
+        ("subscription-id",),
+        [{"id": cluster_a}, {"id": cluster_b}],
+    )
+
+    assert virtual_machines == {
+        cluster_a.casefold(): [
+            {
+                "id": (
+                    "/subscriptions/test/resourceGroups/vms/providers/"
+                    "Microsoft.HybridCompute/machines/vm-01"
+                ),
+                "name": "vm-01",
+                "resource_group": "vms",
+                "location": "westeurope",
+                "provisioning_state": "Succeeded",
+            }
+        ],
+        cluster_b.casefold(): [
+            {
+                "id": "/subscriptions/test/vm-02",
+                "name": "vm-02",
+                "resource_group": "vms-b",
+                "location": "eastus",
+                "provisioning_state": "Succeeded",
+            }
+        ],
+    }
+    assert "microsoft.azurestackhci/virtualmachineinstances" in client.requests[0].query
+    assert "microsoft.hybridcompute/machines" in client.requests[0].query
+    assert "properties.parentClusterResourceId" in client.requests[0].query
+    assert cluster_a in client.requests[0].query
+    assert client.requests[1].options.skip_token == "next-page"
+
+
+def test_vm_discovery_skips_resource_graph_query_when_no_clusters_exist() -> None:
+    class FakeResourceGraphClient:
+        def resources(self, request: QueryRequest) -> SimpleNamespace:
+            raise AssertionError("Resource Graph should not be queried without clusters")
+
+    assert discover_cluster_virtual_machines(
+        FakeResourceGraphClient(),  # type: ignore[arg-type]
+        ("subscription-id",),
+        [],
+    ) == {}
 
 
 def test_insights_collection_maps_arc_machine_events_to_parent_cluster(

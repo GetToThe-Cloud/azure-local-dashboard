@@ -73,7 +73,7 @@ jobs:
 
           version = os.environ["RELEASE_VERSION"]
           if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-              raise SystemExit("Release tags must be the exact SemVer version from CHANGELOG.md (for example 0.6.0).")
+              raise SystemExit("Release tags must be the exact SemVer version from CHANGELOG.md (for example 0.6.1).")
 
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
           headings = list(re.finditer(r"^## \[(\d+\.\d+\.\d+)\](?:\s+-\s+.*)?$", changelog, re.MULTILINE))

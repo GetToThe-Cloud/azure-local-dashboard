@@ -2,7 +2,7 @@
 
 A low-cost, read-only operations dashboard for Azure Local clusters. The repository contains a React/TypeScript dashboard, FastAPI service, Azure Resource Graph and Azure Monitor Metrics collector, Azure Table/Blob persistence, Container Apps infrastructure, and GitHub Actions workflows.
 
-> **Implementation status:** this is the 0.6.0 release candidate, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
+> **Implementation status:** this is the working 0.6.1 release, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
 
 ## What works today
 
@@ -12,17 +12,18 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - Azure Resource Graph discovery of `Microsoft.AzureStackHCI/clusters` in configured subscriptions.
 - Azure Monitor metric-definition discovery followed by queries for the official Azure Local metric catalog (60+ documented metrics), limited to metric names and aggregations reported by each resource.
 - Optional Azure Local Insights queries against explicitly configured Log Analytics workspaces. When Insights and its DCR are already enabled, documented events provide node snapshots, aggregate VM states, volume capacity, cluster health counts, and cluster CPU/memory snapshots.
+- Read-only Azure Local VM inventory from Resource Graph, associated to clusters through each VM's Arc parent-cluster resource ID; the list includes VM name, resource group, location, and provisioning state when available.
 - Zstandard-compressed Parquet metric files in date- and cluster-hash-partitioned Blob paths, incremental checkpoints, idempotent batch writes, and a renewable Blob lease to prevent overlapping collectors.
 - Summary JSON for dashboard loading, a DuckDB-backed, cluster-authorized metric-history endpoint, and a 365-day maximum query range.
-- A storage-history endpoint and chart derived only from exact-time-aligned `Volume Size Total` and `Volume Size Available` Azure Monitor measurements; incomplete fleet points remain unavailable.
+- A storage-history endpoint that displays per-cluster `Volume Size Total` and `Volume Size Available` measurements even when timestamps do not align across the fleet; incomplete fleet totals remain unavailable.
 - Operations Admin-configurable storage warning/critical thresholds persisted with conditional updates and recorded in the audit log.
 - Read-only Azure Local update summaries, update packages, and update-run progress/history from the supported ARM API; collection defaults to every six hours and does not trigger scans, prepare, or apply updates.
 - Live Azure Local ARM cluster status, connectivity, and last-sync metadata on dashboard and cluster detail views, separate from Insights health.
 - On-demand, read-only event history from configured Log Analytics workspaces, filtered by exact cluster grants, time range, and severity.
 - English-language, dark-default responsive dashboard with a persistent light/dark switch, URL-backed filters and time range, search, six API-backed KPIs, cluster tiles, freshness indicators, and accessible loading/empty/error states.
-- Cluster detail pages with URL-backed tabs, supported Azure Monitor metric history, and node, volume, and aggregate VM-state snapshots when Insights is configured.
+- Cluster detail pages with URL-backed tabs, supported Azure Monitor metric history, Azure Local VM inventory, and optional node, volume, and aggregate VM-state snapshots from Insights.
 - Platform Admin user/audit views and Operations Admin collector/monitoring-settings views; documentation navigation renders repository Markdown.
-- Per-VM inventory and update information remain visibly unavailable instead of being simulated.
+- Per-VM power and health states remain unavailable unless a supported source reports them; the dashboard does not infer them from provisioning state.
 - Scale-to-zero Container App, scheduled Container Apps Job, managed identity, storage lifecycle policy, Docker build, Bicep, deployment script, CI scanning, and OIDC deployment workflow.
 
 ## Deploy a published release to Azure
@@ -41,7 +42,7 @@ Existing deployments check GitHub for a newer stable release hourly through the 
 
 These features are **not implemented yet** and must not be interpreted as collected or supported:
 
-- Per-VM inventory and individual VM power/provisioning/health details, persistent event history independent of Log Analytics retention, and historical Insights snapshots.
+- Per-VM power and health details, persistent event history independent of Log Analytics retention, and historical Insights snapshots.
 - Update-run history is exposed from Azure's update API and cached in the latest summary; it is not archived independently for 365 days.
 - Subscription/workspace/cluster selection, collection-interval settings, and historical backfill. Log Analytics workspace IDs and subscription IDs must currently be provided during deployment; the app does not enable Insights, install agents, or create DCRs.
 - Full cluster-configuration screens. User management and audit screens are Platform Admin-only; collector status and storage-threshold settings are available to Operations Admin. Backend authorization remains the enforcement boundary.

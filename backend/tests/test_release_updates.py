@@ -356,10 +356,10 @@ def test_platform_admin_can_start_one_update_job(client: TestClient) -> None:
             repository,
             RELEASE_STATUS_KEY,
             {
-                "current_version": "0.5.0",
-                "latest_version": "0.6.0",
-                "release_url": _release("0.6.0")["url"],
-                "release_published_at": _release("0.6.0")["published_at"],
+                "current_version": "0.6.1",
+                "latest_version": "0.6.2",
+                "release_url": _release("0.6.2")["url"],
+                "release_published_at": _release("0.6.2")["published_at"],
                 "checked_at": isoformat(datetime.now(UTC)),
                 "last_successful_check_at": isoformat(datetime.now(UTC)),
                 "check_status": "available",
@@ -376,7 +376,7 @@ def test_platform_admin_can_start_one_update_job(client: TestClient) -> None:
         )
 
         assert response.status_code == 202, response.text
-        assert response.json()["target_version"] == "0.6.0"
+        assert response.json()["target_version"] == "0.6.2"
         assert response.json()["execution"]["status"] == "queued"
         assert second_response.status_code == 409
         assert starter.calls == 1
