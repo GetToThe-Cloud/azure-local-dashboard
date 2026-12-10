@@ -16,7 +16,7 @@ param environmentName string = '${appName}-env'
 param applicationImage string = ''
 
 @description('Image version and commit metadata.')
-param appVersion string = '0.5.0'
+param appVersion string = '0.6.0'
 param gitSha string = 'unknown'
 param buildTimestamp string = 'unknown'
 
@@ -54,9 +54,20 @@ var metricsContainerName = 'metrics'
 var summariesContainerName = 'summaries'
 var blobContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
 var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
+var jobStartRoleDefinitionGuid = guid(subscription().id, 'AzureLocalOperationsMonitorJobStarter')
+var containerAppUpdateRoleDefinitionGuid = guid(subscription().id, 'AzureLocalOperationsMonitorUpdater')
+var jobStartRoleDefinitionId = subscriptionResourceId(
+  'Microsoft.Authorization/roleDefinitions',
+  jobStartRoleDefinitionGuid
+)
+var containerAppUpdateRoleDefinitionId = subscriptionResourceId(
+  'Microsoft.Authorization/roleDefinitions',
+  containerAppUpdateRoleDefinitionGuid
+)
 // ARM still evaluates dependency resource IDs for conditional resources.
 var acrResourceName = empty(registryName) ? 'acrdummy' : registryName
 var collectorJobName = 'collector-${uniqueString(appName, resourceGroup().id)}'
+var updateJobName = 'updater-${uniqueString(appName, resourceGroup().id)}'
 var baseEnv = [
   {
     name: 'APP_ENV'
@@ -107,13 +118,36 @@ var baseEnv = [
     value: string(retentionDays)
   }
 ]
-var appEnv = concat(baseEnv, empty(bootstrapAdminToken) ? [] : [
+var appEnv = concat(baseEnv, [
+  {
+    name: 'CONTAINER_APPS_UPDATE_JOB_RESOURCE_ID'
+    value: empty(applicationImage) ? '' : resourceId('Microsoft.App/jobs', updateJobName)
+  }
+], empty(bootstrapAdminToken) ? [] : [
   {
     name: 'BOOTSTRAP_ADMIN_TOKEN'
     secretRef: 'bootstrap-admin-token'
   }
 ])
 var collectorEnv = baseEnv
+var updateJobEnv = empty(applicationImage) ? [] : concat(baseEnv, [
+  {
+    name: 'UPDATER_IDENTITY_CLIENT_ID'
+    value: updateIdentity!.properties.clientId
+  }
+  {
+    name: 'UPDATE_TARGET_APP_RESOURCE_ID'
+    value: resourceId('Microsoft.App/containerApps', appName)
+  }
+  {
+    name: 'UPDATE_TARGET_COLLECTOR_JOB_RESOURCE_ID'
+    value: resourceId('Microsoft.App/jobs', collectorJobName)
+  }
+  {
+    name: 'UPDATE_TARGET_UPDATE_JOB_RESOURCE_ID'
+    value: resourceId('Microsoft.App/jobs', updateJobName)
+  }
+])
 
 resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = if (!empty(registryName)) {
   name: acrResourceName
@@ -241,6 +275,19 @@ resource appIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-3
   }
 }
 
+resource updateIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (!empty(applicationImage)) {
+  name: '${appName}-updater'
+  location: location
+  tags: {
+    application: 'azure-local-operations-monitor'
+  }
+}
+
+module updateRoles './modules/update-roles.bicep' = if (!empty(applicationImage)) {
+  name: 'update-roles-${uniqueString(appName, resourceGroup().id)}'
+  scope: subscription()
+}
+
 resource blobDataRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(storage.id, appIdentity.id, blobContributorRoleId)
   scope: storage
@@ -259,6 +306,19 @@ resource tableDataRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributorRoleId)
   }
+}
+
+resource updateJobStartRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(applicationImage)) {
+  name: guid(updateJob.id, appIdentity.id, jobStartRoleDefinitionId)
+  scope: updateJob
+  properties: {
+    principalId: appIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: jobStartRoleDefinitionId
+  }
+  dependsOn: [
+    updateRoles
+  ]
 }
 
 module acrPullRole './modules/acr-pull-role.bicep' = if (!empty(registryName)) {
@@ -460,9 +520,104 @@ resource collectorJob 'Microsoft.App/jobs@2024-03-01' = if (!empty(applicationIm
   }
 }
 
+resource updateJob 'Microsoft.App/jobs@2024-03-01' = if (!empty(applicationImage)) {
+  name: updateJobName
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${appIdentity.id}': {}
+      '${updateIdentity!.id}': {}
+    }
+  }
+  properties: {
+    environmentId: managedEnvironment.id
+    configuration: {
+      triggerType: 'Manual'
+      replicaTimeout: 3600
+      replicaRetryLimit: 0
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      registries: empty(registryName) ? [] : [
+        {
+          server: '${acrResourceName}.azurecr.io'
+          identity: appIdentity.id
+        }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'updater'
+          image: applicationImage
+          command: [
+            'python'
+            '-m'
+            'app.update_deployer'
+          ]
+          resources: {
+            cpu: json('0.25')
+            memory: '0.5Gi'
+          }
+          env: updateJobEnv
+        }
+      ]
+    }
+  }
+  dependsOn: [
+    tableDataRole
+    acrPullRole
+  ]
+  tags: {
+    application: 'azure-local-operations-monitor'
+  }
+}
+
+resource appUpdateRoleOnDashboard 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(applicationImage)) {
+  name: guid(dashboard.id, updateIdentity!.id, containerAppUpdateRoleDefinitionId)
+  scope: dashboard
+  properties: {
+    principalId: updateIdentity!.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: containerAppUpdateRoleDefinitionId
+  }
+  dependsOn: [
+    updateRoles
+  ]
+}
+
+resource appUpdateRoleOnCollector 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(applicationImage)) {
+  name: guid(collectorJob.id, updateIdentity!.id, containerAppUpdateRoleDefinitionId)
+  scope: collectorJob
+  properties: {
+    principalId: updateIdentity!.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: containerAppUpdateRoleDefinitionId
+  }
+  dependsOn: [
+    updateRoles
+  ]
+}
+
+resource appUpdateRoleOnUpdater 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(applicationImage)) {
+  name: guid(updateJob.id, updateIdentity!.id, containerAppUpdateRoleDefinitionId)
+  scope: updateJob
+  properties: {
+    principalId: updateIdentity!.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: containerAppUpdateRoleDefinitionId
+  }
+  dependsOn: [
+    updateRoles
+  ]
+}
+
 output registryLoginServer string = empty(registryName) ? '' : '${acrResourceName}.azurecr.io'
 output storageBlobEndpoint string = storage.properties.primaryEndpoints.blob
 output storageTableEndpoint string = storage.properties.primaryEndpoints.table
 output identityPrincipalId string = appIdentity.properties.principalId
 output applicationUrl string = empty(applicationImage) ? '' : 'https://${dashboard!.properties.configuration.ingress.fqdn}'
 output collectorJobName string = empty(applicationImage) ? '' : collectorJob!.name
+output updateJobName string = empty(applicationImage) ? '' : updateJob!.name

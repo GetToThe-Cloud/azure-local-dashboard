@@ -335,6 +335,12 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
 .detail-panel { margin-block-end: 11px; }
 .detail-panel > .data-freshness { margin-block-start: 8px; border-block-start: 1px solid var(--line); }
 .wide-panel { grid-column: 1 / -1; }
+.application-update-panel .panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-block-end: 12px; }
+.application-update-panel .panel-heading h2 { margin: 0; font-size: 13px; }
+.application-update-panel .panel-heading p, .application-update-panel > p { margin: 5px 0 0; color: var(--muted); font-size: 9px; line-height: 1.5; }
+.application-update-panel a { color: var(--accent); }
+.application-update-panel .panel-note { margin-block: 9px; }
+.application-update-panel .button:disabled { cursor: not-allowed; opacity: .55; }
 .monitoring-settings-panel { margin-block-start: 14px; }
 .monitoring-settings-form { display: grid; grid-template-columns: repeat(2, minmax(0, 180px)) auto; align-items: end; gap: 12px; margin-block-start: 14px; }
 .monitoring-settings-form label { display: grid; gap: 6px; color: var(--muted-strong); font-size: 10px; font-weight: 650; }

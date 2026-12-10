@@ -4,6 +4,21 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
+### Added
+
+- Hourly-cached GitHub stable-release checks in the scheduled collector, persisted in the existing state store.
+- Platform Admin release status and an explicit control to start a dedicated Container Apps updater job.
+- A separate updater managed identity with resource-scoped Container Apps permissions, isolated from the collector's read-only monitoring identity.
+- Updater verification and best-effort restoration of previous Container Apps templates when applying a release fails.
+- Infrastructure CI assertions for manual updater-job configuration and least-privilege custom-role scopes.
+
+### Changed
+
+- Updated frontend, backend, and infrastructure release metadata to version 0.6.0.
+- Documented release checks, update behavior, required role-assignment permissions, and the GHCR image transition.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

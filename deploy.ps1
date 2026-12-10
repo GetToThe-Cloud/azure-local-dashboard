@@ -35,6 +35,59 @@ function Get-AzValue {
     return ($result -join "`n").Trim()
 }
 
+function Select-MonitoringSubscriptionIds {
+    param([string] $DeploymentSubscriptionId)
+
+    $tenantId = Get-AzValue -Arguments @('account', 'show', '--query', 'tenantId', '--output', 'tsv')
+    $accountsJson = Get-AzValue -Arguments @('account', 'list', '--all', '--output', 'json')
+    $subscriptions = @(
+        $accountsJson |
+            ConvertFrom-Json |
+            Where-Object { $_.tenantId -eq $tenantId -and $_.state -eq 'Enabled' } |
+            Sort-Object -Property name
+    )
+    if ($subscriptions.Count -eq 0) {
+        throw "No enabled subscriptions were found in tenant '$tenantId'."
+    }
+
+    Write-Host 'Choose one or more subscriptions containing Azure Local clusters:'
+    for ($index = 0; $index -lt $subscriptions.Count; $index++) {
+        $subscription = $subscriptions[$index]
+        $deploymentMarker = if ($subscription.id -eq $DeploymentSubscriptionId) {
+            ' [deployment subscription]'
+        }
+        else {
+            ''
+        }
+        Write-Host ('  {0}. {1} ({2}){3}' -f ($index + 1), $subscription.name, $subscription.id, $deploymentMarker)
+    }
+
+    $selection = Read-Host 'Enter subscription numbers separated by commas (Enter uses the deployment subscription)'
+    if ([string]::IsNullOrWhiteSpace($selection)) {
+        return @($DeploymentSubscriptionId)
+    }
+
+    $selectedIds = [Collections.Generic.List[string]]::new()
+    foreach ($item in $selection.Split(',')) {
+        $value = $item.Trim()
+        if ($value -notmatch '^\d+$') {
+            throw "Invalid subscription selection '$value'. Enter the displayed numbers separated by commas."
+        }
+        $selectedIndex = [int]$value - 1
+        if ($selectedIndex -lt 0 -or $selectedIndex -ge $subscriptions.Count) {
+            throw "Subscription selection '$value' is outside the displayed range."
+        }
+        $subscriptionId = $subscriptions[$selectedIndex].id
+        if (-not $selectedIds.Contains($subscriptionId)) {
+            $selectedIds.Add($subscriptionId)
+        }
+    }
+    if ($selectedIds.Count -eq 0) {
+        throw 'Select at least one monitoring subscription.'
+    }
+    return $selectedIds.ToArray()
+}
+
 function Invoke-BicepDeployment {
     param(
         [string] $TargetResourceGroup,
@@ -211,7 +264,7 @@ if ($ContainerAppsLogAnalyticsWorkspaceResourceId -notmatch '^/subscriptions/([0
     throw 'Container Apps Log Analytics workspace resource ID must identify a Microsoft.OperationalInsights/workspaces resource.'
 }
 if ($MonitoringSubscriptionIds.Count -eq 0) {
-    $MonitoringSubscriptionIds = @($SubscriptionId)
+    $MonitoringSubscriptionIds = Select-MonitoringSubscriptionIds -DeploymentSubscriptionId $SubscriptionId
 }
 if ($LogAnalyticsWorkspaceIds.Count -ne $LogAnalyticsWorkspaceResourceIds.Count) {
     throw 'Provide one Log Analytics workspace resource ID for every workspace ID.'

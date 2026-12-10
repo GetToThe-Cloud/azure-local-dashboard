@@ -97,6 +97,7 @@ class Settings:
     retention_days: int
     log_analytics_workspaces: tuple[LogAnalyticsWorkspace, ...]
     static_dir: str
+    update_job_resource_id: str | None = None
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -113,7 +114,7 @@ class Settings:
 
         return cls(
             app_env=os.getenv("APP_ENV", "development"),
-            app_version=os.getenv("APP_VERSION", "0.5.0"),
+            app_version=os.getenv("APP_VERSION", "0.6.0"),
             git_sha=os.getenv("GIT_SHA", "unknown"),
             build_timestamp=os.getenv("BUILD_TIMESTAMP", "unknown"),
             bootstrap_admin_token=os.getenv("BOOTSTRAP_ADMIN_TOKEN") or None,
@@ -133,6 +134,7 @@ class Settings:
                 os.getenv("LOG_ANALYTICS_WORKSPACES", "")
             ),
             static_dir=os.getenv("STATIC_DIR", "../frontend/dist"),
+            update_job_resource_id=os.getenv("CONTAINER_APPS_UPDATE_JOB_RESOURCE_ID") or None,
         )
 
     @property

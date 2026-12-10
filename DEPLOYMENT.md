@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Azure CLI, signed in to the intended tenant/subscription.
-- Azure permissions to create resource groups/resources, assign managed-identity roles, and assign Reader at each monitored subscription. The deployment identity generally needs `Owner` or a combination including role-assignment permissions at all target scopes.
+- Azure permissions to create resource groups/resources, create custom role definitions and role assignments, and assign Reader at each monitored subscription. The deployment identity generally needs `Owner` or a combination including `Microsoft.Authorization/roleDefinitions/write` and role-assignment permissions at all target scopes.
 - A supported Container Apps region and a globally available ACR and Storage account name.
 - PowerShell 7+ for `deploy.ps1`. The script uses ACR's remote build, so a local Docker daemon is not required.
 
@@ -24,6 +24,8 @@ From the repository root:
   -AdminDisplayName 'Operations Admin'
 ```
 
+If `-MonitoringSubscriptionIds` is omitted, the script lists enabled subscriptions in the signed-in deployment tenant and prompts for one or more numbers separated by commas. Press Enter to monitor only the deployment subscription. Pass `-MonitoringSubscriptionIds` explicitly to skip the prompt, for example in automation.
+
 If `-AdminPassword` is omitted, the script prompts using a SecureString. To run noninteractively, pass a SecureString from a secure job and provide all deployment parameters. Do not put an administrator password or bootstrap value in repository files or command history.
 
 The script deterministically names ACR and Storage from the subscription, resource group, and app name. It writes ARM parameters to a temporary user-restricted file, removes it after deployment, and never puts the bootstrap token in Azure CLI arguments. It then:
@@ -36,7 +38,7 @@ The script deterministically names ACR and Storage from the subscription, resour
 
 The Container Apps environment sends console/system logs and metrics through Azure Monitor diagnostic settings to the workspace supplied by `-ContainerAppsLogAnalyticsWorkspaceResourceId`. Use the approved workspace; its existing daily ingestion cap remains managed by the landing zone. This platform logging destination is separate from the optional `LogAnalyticsWorkspaceIds` and `LogAnalyticsWorkspaceResourceIds` parameters below, which configure application queries against Azure Local Insights workspaces.
 
-Subsequent runs check the existing app's explicit bootstrap-initialized state, do not reset existing users, and ensure the one-time token is absent. Resource names are stable for the same deployment inputs. Target subscription role assignments are optional by supplying `-MonitoringSubscriptionIds`; every target scope must allow role assignment by the deployment identity.
+Subsequent runs check the existing app's explicit bootstrap-initialized state, do not reset existing users, and ensure the one-time token is absent. Resource names are stable for the same deployment inputs. The selected monitoring subscriptions receive Reader assignments for the app identity; every target scope must allow role assignment by the deployment identity.
 
 The optional workspace parameters enable read-only Azure Local Insights collection and the on-demand `/api/events` endpoint. Configure Insights and its DCR for each cluster before adding a workspace; this deployment does not install agents or create DCRs. Include every workspace that receives those DCR events. The Container Apps diagnostics workspace is not implicitly reused, even if it happens to be the same workspace. Each configured workspace receives a workspace-scoped Log Analytics Reader assignment for the app identity. The deployment identity must be permitted to create that assignment, including in cross-subscription workspace scopes. Event queries use the workspace's retention and ingestion delay; event history is not copied into Blob Storage. Without this configuration, Insights-derived health, VM counts, alerts, and volume inventory remain unknown, and `/api/events` reports `unconfigured`.
 
@@ -58,6 +60,14 @@ The root `Dockerfile` builds the Vite frontend and installs the FastAPI backend 
 The Container App is HTTPS-only, uses consumption resources, scales from zero to three replicas, and uses an HTTP concurrency rule. The scheduled job defaults to every five minutes and terminates after collection. Metrics and Insights use that cadence; read-only Azure Local update resources are queried every six hours by default (`UPDATE_COLLECTION_INTERVAL_HOURS`, configurable from 1 to 168). The collector uses one shared managed identity and a renewable Blob lease. Check runtime support, quota, API-version availability, and read permissions in the target Azure environment before production.
 
 The default Storage account permits public network access but disables public blob access and shared-key authentication. Configure private endpoints, DNS, and Container Apps VNet integration before using this with storage accounts that require private connectivity.
+
+## Release updates
+
+The scheduled collector checks the public GitHub Releases API for the latest stable project release. It reads the API at most once per hour and stores the result in the existing Azure Table state store, so the check continues while the dashboard scales to zero. The **Collector status** page shows the installed version, latest release, last check, and update-job state. Only a **Platform Admin** can start an update, and starting one is an explicit action; new releases are not rolled out automatically.
+
+The template creates a separate manual Container Apps Job and a dedicated updater managed identity. The dashboard identity receives only `Microsoft.App/jobs/start/action` on that job. The updater identity receives read/write permissions only on the dashboard Container App, collector Job, and updater Job; it does not receive write access to monitored subscriptions. The collector identity retains its existing read-only monitoring permissions. The updater applies the selected immutable version from `ghcr.io/buzzict/azure-local-dashboard`, preserves the existing Container Apps template configuration, and updates the app, collector, and updater job images/version metadata together. If an Azure update fails, it attempts to restore the previous templates and reports whether rollback also failed.
+
+The release image is public GHCR. If the deployment currently runs an image built into ACR, the first GitHub release update switches the three workloads to the public GHCR release image; the ACR can remain provisioned but is no longer used for those workloads. Keep the GHCR package public for the update job to pull it. Applying updates requires a deployment identity that can create the two custom roles at the deployment subscription scope and assign them to the three Container Apps resources. If those role-definition permissions are unavailable, the Bicep deployment fails rather than falling back to broader built-in permissions.
 
 ## GitHub Actions with OIDC
 
@@ -178,7 +188,7 @@ Use the Azure Local metrics guide's stated platform metric availability and actu
 - Confirm the first collection in `/api/admin/collector` and verify `summaries/latest.json` exists.
 - Check Container Apps Job execution history and storage/data-plane role assignments when collection is stale.
 - Check `/api/version` after each deployment.
-- Roll back by redeploying the previous image tag through the same Bicep deployment workflow. The app currently has no automated rollback controller or database migration mechanism.
+- If an update fails, its updater makes a best-effort attempt to restore the previous Container Apps templates; this does not guarantee application health or reverse external side effects. For a deliberate rollback, redeploy the previous image tag through the same Bicep workflow. There is no separate rollback controller or database migration mechanism.
 - Test upgrades and rollback in a non-production resource group first. The backend schema is versioned only through the application release; no production migration has been run here.
 
 ## Real Azure validation still required

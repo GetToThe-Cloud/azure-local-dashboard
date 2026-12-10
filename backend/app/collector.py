@@ -23,6 +23,7 @@ from app.monitoring import (
     metric_rows,
     summarize_cluster,
 )
+from app.release_updates import refresh_release_status
 from app.repository import StateRepository, create_repository
 from app.security import isoformat, parse_datetime
 from app.settings import Settings
@@ -118,9 +119,7 @@ def discover_cluster_nodes(
     cluster_resources: list[dict[str, Any]],
 ) -> dict[str, list[str]]:
     cluster_ids = [
-        resource["id"]
-        for resource in cluster_resources
-        if isinstance(resource.get("id"), str)
+        resource["id"] for resource in cluster_resources if isinstance(resource.get("id"), str)
     ]
     nodes_by_cluster: dict[str, list[str]] = {
         cluster_id.casefold(): [] for cluster_id in cluster_ids
@@ -305,8 +304,7 @@ def _collect_under_lease(
     failures: list[dict[str, str]] = []
     previous_summary = monitoring_store.read_summary()
     previous_clusters = {
-        str(item.get("id", "")).casefold(): item
-        for item in previous_summary.get("clusters", [])
+        str(item.get("id", "")).casefold(): item for item in previous_summary.get("clusters", [])
     }
 
     monitor_clients: dict[str, MonitorManagementClient] = {}
@@ -362,9 +360,7 @@ def _collect_under_lease(
                     cluster_id,
                     error.__class__.__name__,
                 )
-                failures.append(
-                    {"cluster_id": cluster_id, "error": error.__class__.__name__}
-                )
+                failures.append({"cluster_id": cluster_id, "error": error.__class__.__name__})
 
             preserve_previous_updates(cluster_summary, previous_cluster)
             if update_collection_due(
@@ -515,9 +511,7 @@ def _collect_insights(
             except InsightsQueryError as error:
                 logger.error("Insights payload was invalid for cluster %s", cluster_id)
                 _mark_insights_failed(cluster)
-                failures.append(
-                    {"cluster_id": cluster_id, "error": error.__class__.__name__}
-                )
+                failures.append({"cluster_id": cluster_id, "error": error.__class__.__name__})
         elif successful_workspaces and key not in failed_clusters:
             cluster.update(snapshot_from_events(cluster_id, []))
         else:
@@ -552,6 +546,10 @@ def main() -> int:
         config.metric_container,
         config.summary_container,
     )
+    try:
+        refresh_release_status(repository, config.app_version)
+    except (AzureError, OSError, RuntimeError, ValueError) as error:
+        logger.error("GitHub release status could not be saved: %s", error.__class__.__name__)
     try:
         collect_once(config, repository, monitoring_store)
     except CollectorAlreadyRunning:
