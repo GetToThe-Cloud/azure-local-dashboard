@@ -114,7 +114,7 @@ class Settings:
 
         return cls(
             app_env=os.getenv("APP_ENV", "development"),
-            app_version=os.getenv("APP_VERSION", "0.6.3"),
+            app_version=os.getenv("APP_VERSION", "0.6.4"),
             git_sha=os.getenv("GIT_SHA", "unknown"),
             build_timestamp=os.getenv("BUILD_TIMESTAMP", "unknown"),
             bootstrap_admin_token=os.getenv("BOOTSTRAP_ADMIN_TOKEN") or None,

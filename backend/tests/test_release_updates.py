@@ -381,6 +381,8 @@ def test_platform_admin_can_start_one_update_job(
         )
         assert bootstrap.status_code == 200
         csrf = admin_client.cookies["ops_csrf"]
+        assert admin_client.get("/api/auth/csrf").json()["csrf_token"] == csrf
+        assert admin_client.get("/api/auth/session").status_code == 200
         repository = admin_client.app.state.repository
         monkeypatch.setattr("app.release_updates._fetch_release", lambda _url: _release("0.6.2"))
         write_state(

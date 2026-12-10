@@ -4,6 +4,17 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-10
+
+### Added
+
+- Automatically refresh collector-backed views when new collection results are available.
+
+### Fixed
+
+- Preserve the session CSRF token when reloading the dashboard, preventing update actions from failing CSRF validation.
+- Advance relative history ranges when collector results change while preserving custom date ranges.
+
 ## [0.6.3] - 2026-12-10
 
 ### Added

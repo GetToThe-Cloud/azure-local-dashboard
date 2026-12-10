@@ -246,7 +246,28 @@ def create_app(
         }
 
     @app.get("/api/auth/csrf")
-    def csrf_token(response: Response) -> dict[str, str]:
+    def csrf_token(request: Request, response: Response) -> dict[str, str]:
+        session_token = request.cookies.get(session_cookie_name(config))
+        if session_token:
+            try:
+                session, _ = authenticate_store_request(request, state_repository, config)
+            except HTTPException as error:
+                if error.status_code != 401:
+                    raise
+            else:
+                existing_token = request.cookies.get(csrf_cookie_name(config))
+                if existing_token and hmac.compare_digest(
+                    digest(existing_token), session["csrf_hash"]
+                ):
+                    return {"csrf_token": existing_token}
+                state_repository.delete(f"session:{digest(session_token)}")
+            response.delete_cookie(
+                session_cookie_name(config),
+                secure=config.secure_cookies,
+                httponly=True,
+                samesite="lax",
+                path="/",
+            )
         token = secrets.token_urlsafe(32)
         response.set_cookie(
             csrf_cookie_name(config),
@@ -453,6 +474,12 @@ def create_app(
             path="/",
         )
         return {"password_updated": True}
+
+    @app.get("/api/collection-version")
+    def collection_version(request: Request) -> dict[str, str | None]:
+        _, user = authenticated(request, state_repository, config)
+        require_usable_account(user)
+        return {"generated_at": monitoring_store.read_summary().get("generated_at")}
 
     @app.get("/api/dashboard")
     def dashboard(

@@ -514,7 +514,6 @@ function App() {
   const clusterId = url.pathname.startsWith('/clusters/')
     ? decodeURIComponent(url.pathname.slice('/clusters/'.length))
     : ''
-  const historyWindow = useMemo(() => getHistoryWindow(url), [url])
   const currentTime = useCurrentTime()
 
   const refreshSession = useCallback(async () => {
@@ -540,6 +539,29 @@ function App() {
     void refreshSession()
   }, [refreshSession])
 
+  const collectionVersionQuery = useQuery({
+    queryKey: ['collection-version'],
+    queryFn: () => api<{ generated_at: string | null }>('/api/collection-version'),
+    enabled: Boolean(user),
+    refetchInterval: 60_000,
+    refetchOnWindowFocus: true,
+  })
+  const collectionVersion = collectionVersionQuery.data?.generated_at
+  const historyWindow = useMemo(
+    () => ({ ...getHistoryWindow(url), collectionVersion }),
+    [url, collectionVersion],
+  )
+
+  useEffect(() => {
+    if (!user || !collectionVersionQuery.isSuccess) return
+    const collectorQueries = new Set([
+      'dashboard', 'cluster', 'collector-status', 'application-update',
+    ])
+    void queryClient.invalidateQueries({
+      predicate: (query) => collectorQueries.has(String(query.queryKey[0])),
+    })
+  }, [user, collectionVersionQuery.isSuccess, collectionVersion, queryClient])
+
   const dashboardParams = new URLSearchParams()
   if (filters.subscription) dashboardParams.set('subscription', filters.subscription)
   if (filters.resourceGroup) dashboardParams.set('resource_group', filters.resourceGroup)
@@ -551,8 +573,8 @@ function App() {
   })
   const dashboard = dashboardQuery.data ?? EMPTY_DASHBOARD
   useEffect(() => {
-    if ((dashboardQuery.error as ApiError | null)?.status === 401) setUser(null)
-  }, [dashboardQuery.error])
+    if ([dashboardQuery.error, collectionVersionQuery.error].some((error) => (error as ApiError | null)?.status === 401)) setUser(null)
+  }, [dashboardQuery.error, collectionVersionQuery.error])
   const clusterQuery = useQuery({
     queryKey: ['cluster', clusterId],
     queryFn: () => api<Cluster>(`/api/cluster?cluster_id=${encodeURIComponent(clusterId)}`),
@@ -562,7 +584,7 @@ function App() {
     ?? dashboard.clusters.find((cluster) => cluster.id.toLowerCase() === clusterId.toLowerCase())
     ?? null
   const historyQuery = useQuery({
-    queryKey: ['history', clusterId, historyWindow.start, historyWindow.end],
+    queryKey: ['history', clusterId, historyWindow.start, historyWindow.end, historyWindow.collectionVersion],
     queryFn: () => {
       const params = new URLSearchParams({
         cluster_id: clusterId,
@@ -588,7 +610,7 @@ function App() {
   })
   if (eventClusterId) eventParams.set('cluster_id', eventClusterId)
   const eventsQuery = useQuery({
-    queryKey: ['events', eventClusterId, eventSeverity, historyWindow.start.toISOString(), historyWindow.end.toISOString()],
+    queryKey: ['events', eventClusterId, eventSeverity, historyWindow.start.toISOString(), historyWindow.end.toISOString(), historyWindow.collectionVersion],
     queryFn: () => api<EventsResponse>(`/api/events?${eventParams.toString()}`),
     enabled: Boolean(user && eventsEnabled),
     refetchInterval: 5 * 60 * 1000,
@@ -605,7 +627,7 @@ function App() {
   })
   if (storageClusterId) storageParams.set('cluster_id', storageClusterId)
   const storageQuery = useQuery({
-    queryKey: ['storage-history', storageClusterId, historyWindow.start.toISOString(), historyWindow.end.toISOString()],
+    queryKey: ['storage-history', storageClusterId, historyWindow.start.toISOString(), historyWindow.end.toISOString(), historyWindow.collectionVersion],
     queryFn: () => api<StorageHistory>(`/api/storage/history?${storageParams.toString()}`),
     enabled: Boolean(user && storageEnabled),
     refetchInterval: 5 * 60 * 1000,
@@ -924,6 +946,11 @@ function App() {
         </header>
 
         <main className="page-content">
+          {collectionVersionQuery.isError && (
+            <div className="warning-banner" role="alert">
+              Automatic refresh unavailable: {errorReason(collectionVersionQuery.error)}
+            </div>
+          )}
           {dashboardQuery.isError && (isOverviewRoute || ['/vms', '/storage', '/events', '/updates'].includes(url.pathname)) ? (
             <ErrorState error={dashboardQuery.error} onRetry={() => void dashboardQuery.refetch()} />
           ) : isClusterRoute ? (

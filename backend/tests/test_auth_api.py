@@ -57,12 +57,53 @@ def test_bootstrap_is_one_time_and_uses_secure_session(client: TestClient) -> No
     assert response.status_code == 409
 
 
+def test_csrf_refresh_preserves_authenticated_session(client: TestClient) -> None:
+    bootstrap_admin(client)
+    original_token = client.cookies["ops_csrf"]
+
+    response = client.get("/api/auth/csrf")
+
+    assert response.json()["csrf_token"] == original_token
+    assert "set-cookie" not in response.headers
+    logout = client.post("/api/auth/logout", headers={"X-CSRF-Token": original_token})
+    assert logout.status_code == 200
+
+
+def test_csrf_refresh_recovers_from_mismatched_session_token(client: TestClient) -> None:
+    bootstrap_admin(client)
+    client.cookies.set("ops_csrf", "stale-token", domain="testserver.local", path="/")
+
+    token = csrf(client)
+
+    assert client.get("/api/auth/session").status_code == 401
+    assert token != "stale-token"
+    response = client.post(
+        "/api/auth/login",
+        headers={"X-CSRF-Token": token},
+        json={"email": "admin@example.test", "password": "Correct Horse Battery 42!"},
+    )
+    assert response.status_code == 200
+
+
 def test_api_errors_include_correlation_id(client: TestClient) -> None:
     response = client.get("/api/dashboard")
     assert response.status_code == 401
     correlation_id = response.headers.get("x-correlation-id")
     assert correlation_id is not None
     assert len(correlation_id) == 32
+
+
+def test_collection_version_requires_authentication_and_tracks_latest_summary(
+    client: TestClient,
+) -> None:
+    assert client.get("/api/collection-version").status_code == 401
+    bootstrap_admin(client)
+    assert client.get("/api/collection-version").json() == {"generated_at": None}
+
+    client.app.state.monitoring_store.summary["generated_at"] = "2026-12-10T10:00:00Z"
+    assert client.get("/api/collection-version").json() == {
+        "generated_at": "2026-12-10T10:00:00Z"
+    }
 
 
 def test_spa_routes_fall_back_to_index_without_masking_missing_api_or_assets(

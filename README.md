@@ -15,6 +15,7 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - Read-only Azure Local VM inventory from Resource Graph, associated to clusters through each VM's Arc parent-cluster resource ID; the list includes VM name, resource group, location, and provisioning state when available.
 - Zstandard-compressed Parquet metric files in date- and cluster-hash-partitioned Blob paths, incremental checkpoints, idempotent batch writes, and a renewable Blob lease to prevent overlapping collectors.
 - Summary JSON for dashboard loading, a DuckDB-backed, cluster-authorized metric-history endpoint, and a 365-day maximum query range.
+- The dashboard checks for new collector results every minute while the tab is active and refreshes the affected views automatically; it also checks when the tab regains focus.
 - A storage-history endpoint that displays per-cluster `Volume Size Total` and `Volume Size Available` measurements even when timestamps do not align across the fleet; incomplete fleet totals remain unavailable.
 - Operations Admin-configurable storage warning/critical thresholds persisted with conditional updates and recorded in the audit log.
 - Read-only Azure Local update summaries, update packages, and update-run progress/history from the supported ARM API; collection defaults to every six hours and does not trigger scans, prepare, or apply updates.
