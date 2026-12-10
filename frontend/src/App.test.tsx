@@ -503,6 +503,12 @@ describe('dashboard components', () => {
         }]}
         intervalMinutes={360}
         onOpenRoute={onOpenRoute}
+        isPlatformAdmin={false}
+        applicationUpdateQuery={{ data: undefined, error: undefined, isError: false, isLoading: false }}
+        onApplicationUpdateRetry={vi.fn()}
+        onStartApplicationUpdate={vi.fn()}
+        startingApplicationUpdate={false}
+        applicationUpdateError={undefined}
       />,
     )
 
@@ -515,6 +521,42 @@ describe('dashboard components', () => {
     )
     fireEvent.click(screen.getByRole('button', { name: /View update packages and run history/ }))
     expect(onOpenRoute).toHaveBeenCalledWith(expect.stringContaining('?tab=updates'))
+  })
+
+  it('shows the application update action on the Updates page for Platform Admins', () => {
+    const onStartApplicationUpdate = vi.fn()
+    render(
+      <UpdatesOverview
+        clusters={[]}
+        intervalMinutes={360}
+        onOpenRoute={vi.fn()}
+        isPlatformAdmin
+        applicationUpdateQuery={{
+          data: {
+            current_version: '0.6.1',
+            latest_version: '0.6.2',
+            release_url: 'https://github.com/GetToThe-Cloud/azure-local-dashboard/releases/tag/0.6.2',
+            release_published_at: '2026-12-10T08:00:00Z',
+            checked_at: '2026-12-10T08:10:00Z',
+            last_successful_check_at: '2026-12-10T08:10:00Z',
+            check_status: 'available',
+            update_available: true,
+            update_job_configured: true,
+            execution: {},
+          },
+          error: undefined,
+          isError: false,
+          isLoading: false,
+        }}
+        onApplicationUpdateRetry={vi.fn()}
+        onStartApplicationUpdate={onStartApplicationUpdate}
+        startingApplicationUpdate={false}
+        applicationUpdateError={undefined}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start update to 0.6.2' }))
+    expect(onStartApplicationUpdate).toHaveBeenCalledOnce()
   })
 
   it('renders loading skeletons without presenting placeholder metric values', () => {

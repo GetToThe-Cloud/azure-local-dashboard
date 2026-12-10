@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from app.repository import SQLiteRepository
 from app.security import isoformat
 from app.update_deployer import (
     IMAGE_REPOSITORY,
+    LATEST_IMAGE,
     UpdateDeploymentError,
     UpdateTarget,
     apply_release_update,
@@ -85,6 +87,22 @@ def test_fetch_latest_release_validates_github_response(monkeypatch: pytest.Monk
     )
     assert request.headers["User-agent"] == "azure-local-operations-monitor"
     assert timeout == 10
+
+
+def test_release_workflow_publishes_version_and_latest_image_tags() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    workflow = (repository_root / ".github/workflows/release.yml").read_text(
+        encoding="utf-8"
+    )
+    publish_step = workflow.split(
+        "name: Build and publish public-ready container image", maxsplit=1
+    )[1].split("name: Publish GitHub release", maxsplit=1)[0]
+
+    version_tag = (
+        "ghcr.io/buzzict/azure-local-dashboard:${{ steps.release.outputs.version }}"
+    )
+    assert version_tag in publish_step
+    assert "ghcr.io/buzzict/azure-local-dashboard:latest" in publish_step
 
 
 def test_release_status_is_cached_for_one_hour_and_tracks_newer_release(tmp_path: Any) -> None:
@@ -152,12 +170,12 @@ def test_update_template_preserves_configuration_and_updates_version() -> None:
     updated = update_container_template(
         resource,
         "dashboard",
-        f"{IMAGE_REPOSITORY}:0.6.0",
+        LATEST_IMAGE,
         "0.6.0",
         "2026-01-01T00:00:00Z",
     )
 
-    assert updated["containers"][0]["image"] == f"{IMAGE_REPOSITORY}:0.6.0"
+    assert updated["containers"][0]["image"] == LATEST_IMAGE
     environment = {entry["name"]: entry for entry in updated["containers"][0]["env"]}
     assert environment["APP_VERSION"]["value"] == "0.6.0"
     assert environment["GIT_SHA"]["value"] == "unknown"
@@ -212,7 +230,7 @@ def _resource(resource_id: str, container_name: str) -> dict[str, Any]:
     }
 
 
-def test_update_applies_release_images_to_all_targets_and_records_status(tmp_path: Any) -> None:
+def test_update_applies_latest_image_to_all_targets_and_records_status(tmp_path: Any) -> None:
     repository = SQLiteRepository(str(tmp_path / "update-success.db"))
     write_state(
         repository,
@@ -244,18 +262,18 @@ def test_update_applies_release_images_to_all_targets_and_records_status(tmp_pat
         "0.5.0",
         targets,
         arm,  # type: ignore[arg-type]
-        lambda: _release("0.6.0"),
+        lambda: _release("0.6.2"),
     )
 
     assert result["status"] == "succeeded"
-    assert result["target_version"] == "0.6.0"
+    assert result["target_version"] == "0.6.2"
     for target in targets:
         resource = arm.resources[target.resource_id]
         assert resource_matches(
             resource,
             target.container_name,
-            f"{IMAGE_REPOSITORY}:0.6.0",
-            "0.6.0",
+            LATEST_IMAGE,
+            "0.6.2",
         )
     assert repository.get(UPDATE_EXECUTION_KEY)[0]["status"] == "succeeded"
 

@@ -491,8 +491,19 @@ def create_app(
             ]
         clusters = with_live_cluster_status(clusters)
         clusters = [with_storage_metrics(item) for item in clusters]
-        total_storage_bytes = sum_nullable(item.get("total_storage_bytes") for item in clusters)
-        used_storage_bytes = sum_nullable(item.get("used_storage_bytes") for item in clusters)
+        storage_clusters = [
+            item
+            for item in clusters
+            if type(item.get("total_storage_bytes")) in (int, float)
+            and type(item.get("used_storage_bytes")) in (int, float)
+            and item["total_storage_bytes"] >= item["used_storage_bytes"] >= 0
+        ]
+        total_storage_bytes = sum_available(
+            item.get("total_storage_bytes") for item in storage_clusters
+        )
+        used_storage_bytes = sum_available(
+            item.get("used_storage_bytes") for item in storage_clusters
+        )
         storage_used_percent = storage_percent(used_storage_bytes, total_storage_bytes)
         thresholds = read_monitoring_settings(state_repository)
         known_update_states = [
@@ -519,6 +530,23 @@ def create_app(
                 virtual_machines = item.get("virtual_machines")
                 vm_count = len(virtual_machines) if isinstance(virtual_machines, list) else None
             vm_counts.append(vm_count)
+        metric_coverage = {
+            "expected_clusters": len(clusters),
+            "vm_inventory_clusters": sum(
+                type(value) in (int, float) for value in vm_counts
+            ),
+            "vm_state_clusters": sum(
+                type(item.get("running_vm_count")) in (int, float)
+                and type(item.get("stopped_vm_count")) in (int, float)
+                for item in clusters
+            ),
+            "storage_clusters": len(storage_clusters),
+            "event_clusters": sum(
+                type(item.get("active_errors")) in (int, float)
+                or type(item.get("active_warnings")) in (int, float)
+                for item in clusters
+            ),
+        }
         return {
             "generated_at": summary.get("generated_at"),
             "last_successful_collection": summary.get("last_successful_collection"),
@@ -535,18 +563,19 @@ def create_app(
                 cluster_monitoring_state(item, config.collector_interval_minutes) == "stale"
                 for item in clusters
             ),
-            "total_vms": sum_nullable(vm_counts),
-            "running_vms": sum_nullable(item.get("running_vm_count") for item in clusters),
-            "stopped_vms": sum_nullable(item.get("stopped_vm_count") for item in clusters),
+            "total_vms": sum_available(vm_counts),
+            "running_vms": sum_available(item.get("running_vm_count") for item in clusters),
+            "stopped_vms": sum_available(item.get("stopped_vm_count") for item in clusters),
             "total_storage_bytes": total_storage_bytes,
             "used_storage_bytes": used_storage_bytes,
             "storage_used_percent": storage_used_percent,
+            "metric_coverage": metric_coverage,
             "storage_thresholds": {
                 "storage_warning_percent": thresholds["storage_warning_percent"],
                 "storage_critical_percent": thresholds["storage_critical_percent"],
             },
-            "active_errors": sum_nullable(item.get("active_errors") for item in clusters),
-            "active_warnings": sum_nullable(item.get("active_warnings") for item in clusters),
+            "active_errors": sum_available(item.get("active_errors") for item in clusters),
+            "active_warnings": sum_available(item.get("active_warnings") for item in clusters),
             "updates_available": (
                 sum(state == "available" for state in known_update_states)
                 if clusters and len(known_update_states) == len(clusters)
@@ -1547,11 +1576,9 @@ def with_storage_metrics(cluster: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def sum_nullable(values: Any) -> int | float | None:
-    items = list(values)
+def sum_available(values: Any) -> int | float | None:
+    items = [value for value in values if type(value) in (int, float)]
     if not items:
-        return None
-    if any(type(value) not in (int, float) for value in items):
         return None
     return sum(items)
 

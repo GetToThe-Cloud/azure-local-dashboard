@@ -73,7 +73,7 @@ jobs:
 
           version = os.environ["RELEASE_VERSION"]
           if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-              raise SystemExit("Release tags must be the exact SemVer version from CHANGELOG.md (for example 0.6.1).")
+              raise SystemExit("Release tags must be the exact SemVer version from CHANGELOG.md (for example 0.6.2).")
 
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
           headings = list(re.finditer(r"^## \[(\d+\.\d+\.\d+)\](?:\s+-\s+.*)?$", changelog, re.MULTILINE))
@@ -155,7 +155,9 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/buzzict/azure-local-dashboard:${{ steps.release.outputs.version }}
+          tags: |
+            ghcr.io/buzzict/azure-local-dashboard:${{ steps.release.outputs.version }}
+            ghcr.io/buzzict/azure-local-dashboard:latest
       - name: Publish GitHub release
         if: steps.release.outputs.should_publish == 'true'
         env:

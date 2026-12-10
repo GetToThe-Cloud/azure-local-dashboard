@@ -314,6 +314,60 @@ def test_metric_refresh_preserves_insights_event_freshness_metadata() -> None:
     assert cluster_summary["nodes"] == previous_cluster["nodes"]
 
 
+def test_metric_refresh_prefers_current_storage_metrics_over_previous_insights() -> None:
+    cluster_summary = {"total_storage_bytes": 1000, "used_storage_bytes": 600}
+    previous_cluster = {"total_storage_bytes": None, "used_storage_bytes": None}
+
+    preserve_previous_insights(cluster_summary, previous_cluster)
+
+    assert cluster_summary["total_storage_bytes"] == 1000
+    assert cluster_summary["used_storage_bytes"] == 600
+
+
+def test_empty_insights_preserves_monitor_storage_and_resource_graph_vm_count(
+    monkeypatch: Any,
+) -> None:
+    cluster_id = "/subscriptions/test/clusters/cluster-a"
+
+    class FakeLogsClient:
+        def __init__(self, credential: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("app.collector.LogsQueryClient", FakeLogsClient)
+    monkeypatch.setattr("app.collector.query_insights_events", lambda *_: [])
+    cluster = {
+        "id": cluster_id,
+        "total_storage_bytes": 1000,
+        "used_storage_bytes": 600,
+        "vm_inventory_status": "available",
+        "virtual_machines": [{"id": "vm-1"}, {"id": "vm-2"}],
+        "vm_count": None,
+    }
+    failures: list[dict[str, str]] = []
+    lease = SimpleNamespace(ensure_owned=lambda: None)
+    config = SimpleNamespace(
+        log_analytics_workspaces=(SimpleNamespace(workspace_id="workspace"),)
+    )
+
+    _collect_insights(
+        None,
+        config,  # type: ignore[arg-type]
+        [{"id": cluster_id, "arc_node_resource_ids": []}],
+        [cluster],
+        failures,
+        lease,  # type: ignore[arg-type]
+    )
+
+    assert cluster["insights_status"] == "no_data"
+    assert cluster["total_storage_bytes"] == 1000
+    assert cluster["used_storage_bytes"] == 600
+    assert cluster["vm_count"] == 2
+    assert failures == []
+
+
 def test_update_collection_interval_uses_last_attempt_including_failed_attempts() -> None:
     now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
     previous_cluster = {

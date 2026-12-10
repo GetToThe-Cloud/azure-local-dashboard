@@ -4,6 +4,21 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-10
+
+### Added
+
+- Added an Updates page entry point for Platform Admins to find and start application updates.
+
+### Fixed
+
+- Dashboard summaries retain known metric values when some clusters have missing data and report metric coverage.
+- Empty or failed Insights snapshots no longer hide available storage metrics or VM inventory counts.
+
+### Changed
+
+- Release builds publish both versioned and `latest` GHCR image tags; the updater applies `latest` and records the release SemVer.
+
 ## [0.6.1] - 2026-12-10
 
 ### Added

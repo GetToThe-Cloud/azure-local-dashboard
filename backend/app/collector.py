@@ -565,6 +565,11 @@ def preserve_previous_insights(
         "health_status",
     ):
         if field in previous_cluster:
+            if (
+                field in {"total_storage_bytes", "used_storage_bytes"}
+                and cluster_summary.get(field) is not None
+            ):
+                continue
             cluster_summary[field] = previous_cluster[field]
 
 
@@ -631,17 +636,39 @@ def _collect_insights(
         rows = events_by_cluster.get(key, [])
         if rows:
             try:
-                cluster.update(snapshot_from_events(cluster_id, rows))
+                snapshot = snapshot_from_events(cluster_id, rows)
+                _apply_insights_snapshot(cluster, snapshot)
             except InsightsQueryError as error:
                 logger.error("Insights payload was invalid for cluster %s", cluster_id)
                 _mark_insights_failed(cluster)
+                _restore_inventory_vm_count(cluster)
                 failures.append({"cluster_id": cluster_id, "error": error.__class__.__name__})
         elif successful_workspaces and key not in failed_clusters:
-            cluster.update(snapshot_from_events(cluster_id, []))
+            _apply_insights_snapshot(cluster, snapshot_from_events(cluster_id, []))
         else:
             _mark_insights_failed(cluster)
+            _restore_inventory_vm_count(cluster)
         if key in failed_clusters:
             failures.append({"cluster_id": cluster_id, "error": "InsightsQueryFailed"})
+
+
+def _apply_insights_snapshot(
+    cluster: dict[str, Any],
+    snapshot: dict[str, Any],
+) -> None:
+    for field in ("total_storage_bytes", "used_storage_bytes"):
+        if snapshot.get(field) is None:
+            snapshot[field] = cluster.get(field)
+    cluster.update(snapshot)
+    _restore_inventory_vm_count(cluster)
+
+
+def _restore_inventory_vm_count(cluster: dict[str, Any]) -> None:
+    if cluster.get("vm_inventory_status") != "available":
+        return
+    virtual_machines = cluster.get("virtual_machines")
+    if isinstance(virtual_machines, list):
+        cluster["vm_count"] = len(virtual_machines)
 
 
 def _mark_insights_failed(cluster: dict[str, Any]) -> None:
@@ -652,8 +679,6 @@ def _mark_insights_failed(cluster: dict[str, Any]) -> None:
         "vm_count",
         "running_vm_count",
         "stopped_vm_count",
-        "total_storage_bytes",
-        "used_storage_bytes",
         "active_errors",
         "active_warnings",
         "insights_metrics",
