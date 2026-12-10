@@ -63,11 +63,17 @@ The default Storage account permits public network access but disables public bl
 
 ## Release updates
 
+Merging a new SemVer version at the top of `CHANGELOG.md` to `main` automatically starts the Release workflow. It publishes the versioned GHCR image and GitHub release, then updates the Azure portal template on `main`. The workflow skips main-branch pushes when that changelog version is already released. It still supports release-tag pushes and manual dispatch. The `GHCR_TOKEN` repository secret must have package-write access.
+
 The scheduled collector checks the public GitHub Releases API for the latest stable project release. It reads the API at most once per hour and stores the result in the existing Azure Table state store, so the check continues while the dashboard scales to zero. The **Collector status** page shows the installed version, latest release, last check, and update-job state. Only a **Platform Admin** can start an update, and starting one is an explicit action; new releases are not rolled out automatically.
 
 The template creates a separate manual Container Apps Job and a dedicated updater managed identity. The dashboard identity receives only `Microsoft.App/jobs/start/action` on that job. The updater identity receives read/write permissions only on the dashboard Container App, collector Job, and updater Job; it does not receive write access to monitored subscriptions. The collector identity retains its existing read-only monitoring permissions. The updater applies the selected immutable version from `ghcr.io/buzzict/azure-local-dashboard`, preserves the existing Container Apps template configuration, and updates the app, collector, and updater job images/version metadata together. If an Azure update fails, it attempts to restore the previous templates and reports whether rollback also failed.
 
 The release image is public GHCR. If the deployment currently runs an image built into ACR, the first GitHub release update switches the three workloads to the public GHCR release image; the ACR can remain provisioned but is no longer used for those workloads. Keep the GHCR package public for the update job to pull it. Applying updates requires a deployment identity that can create the two custom roles at the deployment subscription scope and assign them to the three Container Apps resources. If those role-definition permissions are unavailable, the Bicep deployment fails rather than falling back to broader built-in permissions.
+
+### First upgrade from 0.5.0
+
+The 0.5.0 deployment does not yet have the updater job or its managed identity, so it cannot use the in-app update button to install its first 0.6.0 release. After the 0.6.0 release is published, redeploy the current portal template to the same deployment subscription and resource group, using the existing app name and the same monitoring-subscription and workspace settings. The release-pinned template applies the 0.6.0 image and provisions the updater resources in that deployment. The deployment identity must also be able to create the subscription-scoped updater roles and assign them to the Container Apps resources. Keep existing resource names and settings, leave `bootstrapAdminToken` empty, and do not delete the resource group. Verify `/api/version` reports 0.6.0 and **Collector status** shows the updater job configured. Later releases are checked hourly and can be started by a Platform Admin from that page.
 
 ## GitHub Actions with OIDC
 
@@ -89,11 +95,11 @@ CI runs the frontend build/linter/audit, backend tests/linter/dependency audit, 
 
 ## Deploy a published release with the Azure button
 
-The README's **Deploy to Azure** button loads the version-pinned `azuredeploy.json` from `raw.githubusercontent.com/GetToThe-Cloud/azure-local-dashboard/main/azuredeploy.json`. This endpoint provides the CORS header required by the Azure portal; GitHub release-asset download URLs do not. The Release workflow updates the file on `main` after publishing the latest release and also attaches the same template to the GitHub release. The workflow runs when a version tag is pushed. The tag must exactly match the newest released SemVer heading in `CHANGELOG.md` (without a `v` prefix), and that version must also match `frontend/package.json` and `backend/pyproject.toml`. For example:
+The README's **Deploy to Azure** button loads the version-pinned `azuredeploy.json` from `raw.githubusercontent.com/GetToThe-Cloud/azure-local-dashboard/main/azuredeploy.json`. This endpoint provides the CORS header required by the Azure portal; GitHub release-asset download URLs do not. The Release workflow updates the file on `main` after publishing the latest release and also attaches the same template to the GitHub release. A new SemVer section merged to `main` starts publication automatically; pushing a matching version tag or manually dispatching the workflow are also supported. The version must match the newest SemVer heading in `CHANGELOG.md` (without a `v` prefix), `frontend/package.json`, and `backend/pyproject.toml`. For example, to publish manually:
 
 ```bash
-git tag 0.5.0
-git push origin 0.5.0
+git tag 0.6.0
+git push origin 0.6.0
 ```
 
 The workflow builds and pushes `ghcr.io/buzzict/azure-local-dashboard:<version>`, compiles the Bicep template, pins its image and version metadata to that release, creates a GitHub release with the matching changelog notes and `azuredeploy.json` attached, and synchronizes the pinned template to the CORS-enabled `main` URL used by the button. Because the image is in a personal GHCR namespace, create a classic personal access token with only the `write:packages` scope and add it as the repository Actions secret `GHCR_TOKEN`. The workflow uses `GITHUB_TOKEN` separately to publish the GitHub release and update the generated template on `main`; no Azure credentials are needed to publish a release.
