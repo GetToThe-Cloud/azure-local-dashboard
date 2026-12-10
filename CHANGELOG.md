@@ -4,6 +4,16 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-10
+
+### Added
+
+- Add LocalOps browser and Apple touch icons.
+
+### Fixed
+
+- Keep the mobile navigation drawer above its backdrop so menu items can be selected.
+
 ## [0.6.4] - 2026-12-10
 
 ### Added

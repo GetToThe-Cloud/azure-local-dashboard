@@ -414,7 +414,9 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
 .markdown-page a { color: var(--accent); }
 .markdown-page pre, .markdown-page code { overflow-x: auto; color: var(--text); background: var(--card2); border-radius: 6px; }
 .markdown-page pre { padding: 12px; border: 1px solid var(--line); }
-.drawer-backdrop, .sidebar-backdrop { position: fixed; z-index: 30; inset: 0; background: rgb(0 0 0 / 48%); border: 0; }
+.drawer-backdrop, .sidebar-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 48%); border: 0; }
+.drawer-backdrop { z-index: 30; }
+.sidebar-backdrop { z-index: 19; }
 .detail-drawer { position: fixed; z-index: 31; inset-block: 0; inset-inline-end: 0; width: min(520px, 94vw); overflow: auto; padding: 20px; background: var(--side); border-inline-start: 1px solid var(--line); box-shadow: -15px 0 40px rgb(0 0 0 / 25%); }
 .drawer-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .drawer-heading h2 { overflow-wrap: anywhere; margin: 0; font-size: 16px; }
