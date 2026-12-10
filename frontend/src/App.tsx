@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, ReactNode } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
   AlertTriangle,
@@ -279,6 +279,28 @@ type CollectorStatus = {
   collection_failures: { cluster_id: string; error: string }[]
   update_collection_failures: { cluster_id: string; error: string }[]
   configured_subscriptions: number
+}
+
+type ApplicationUpdateStatus = {
+  current_version: string
+  latest_version: string | null
+  release_url: string | null
+  release_published_at: string | null
+  checked_at: string | null
+  last_successful_check_at: string | null
+  check_status: 'available' | 'up_to_date' | 'check_failed' | 'not_checked' | string
+  update_available: boolean
+  error_code?: string
+  update_job_configured: boolean
+  execution: {
+    status?: string | null
+    target_version?: string | null
+    requested_at?: string | null
+    completed_at?: string | null
+    error_code?: string | null
+    execution_id?: string | null
+    execution_name?: string | null
+  }
 }
 
 type MonitoringSettings = StorageThresholds & {
@@ -572,6 +594,18 @@ function App() {
     queryFn: () => api<CollectorStatus>('/api/admin/collector'),
     enabled: Boolean(user && isOperationsAdmin),
     refetchInterval: 60_000,
+  })
+  const applicationUpdateQuery = useQuery({
+    queryKey: ['application-update'],
+    queryFn: () => api<ApplicationUpdateStatus>('/api/admin/application-update'),
+    enabled: Boolean(user && isPlatformAdmin && url.pathname === '/collector'),
+    refetchInterval: 60_000,
+  })
+  const startApplicationUpdateMutation = useMutation({
+    mutationFn: () => api('/api/admin/application-update/start', { method: 'POST' }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['application-update'] })
+    },
   })
   const usersQuery = useQuery({
     queryKey: ['admin-users'],
@@ -937,6 +971,12 @@ function App() {
                   settingsQuery={monitoringSettingsQuery}
                   onSettingsRetry={() => void monitoringSettingsQuery.refetch()}
                   onSaveSettings={saveMonitoringSettings}
+                  isPlatformAdmin={isPlatformAdmin}
+                  applicationUpdateQuery={applicationUpdateQuery}
+                  onApplicationUpdateRetry={() => void applicationUpdateQuery.refetch()}
+                  onStartApplicationUpdate={() => startApplicationUpdateMutation.mutate()}
+                  startingApplicationUpdate={startApplicationUpdateMutation.isPending}
+                  applicationUpdateError={startApplicationUpdateMutation.error}
                 />
               : <EmptyState title={t('noPermission')} reason="This page requires the Operations Admin role." />
           ) : url.pathname === '/admin/users' ? (
@@ -2239,6 +2279,12 @@ function CollectorPage({
   settingsQuery,
   onSettingsRetry,
   onSaveSettings,
+  isPlatformAdmin,
+  applicationUpdateQuery,
+  onApplicationUpdateRetry,
+  onStartApplicationUpdate,
+  startingApplicationUpdate,
+  applicationUpdateError,
 }: {
   query: QueryState<CollectorStatus>
   onRetry: () => void
@@ -2246,6 +2292,12 @@ function CollectorPage({
   settingsQuery: QueryState<MonitoringSettings>
   onSettingsRetry: () => void
   onSaveSettings: (settings: StorageThresholds) => Promise<MonitoringSettings>
+  isPlatformAdmin: boolean
+  applicationUpdateQuery: QueryState<ApplicationUpdateStatus>
+  onApplicationUpdateRetry: () => void
+  onStartApplicationUpdate: () => void
+  startingApplicationUpdate: boolean
+  applicationUpdateError: unknown
 }) {
   return (
     <section className="page-section">
@@ -2276,12 +2328,89 @@ function CollectorPage({
         </div>
       ) : <EmptyState title={t('statusUnknown')} reason="Collector status has not been collected yet." />}
       <DataFreshness source="/api/admin/collector" timestamp={query.data?.last_successful_collection ?? null} intervalMinutes={interval} />
+      {isPlatformAdmin && (
+        <ApplicationUpdatePanel
+          query={applicationUpdateQuery}
+          onRetry={onApplicationUpdateRetry}
+          onStart={onStartApplicationUpdate}
+          starting={startingApplicationUpdate}
+          startError={applicationUpdateError}
+        />
+      )}
       <MonitoringSettingsForm
         query={settingsQuery}
         onRetry={onSettingsRetry}
         onSave={onSaveSettings}
       />
     </section>
+  )
+}
+
+export function ApplicationUpdatePanel({
+  query,
+  onRetry,
+  onStart,
+  starting,
+  startError,
+}: {
+  query: QueryState<ApplicationUpdateStatus>
+  onRetry: () => void
+  onStart: () => void
+  starting: boolean
+  startError: unknown
+}) {
+  const status = query.data
+  const executionStatus = status?.execution.status
+  const updateRunning = executionStatus === 'starting' || executionStatus === 'queued' || executionStatus === 'running'
+  const canStart = Boolean(
+    status?.update_job_configured
+    && status.update_available
+    && !updateRunning
+    && !starting,
+  )
+
+  return (
+    <div className="detail-panel wide-panel application-update-panel">
+      <div className="panel-heading">
+        <div>
+          <h2>Application updates</h2>
+          <p>Stable GitHub releases are checked hourly by the scheduled collector.</p>
+        </div>
+        <button className="button button-secondary" onClick={onRetry}>{t('retry')}</button>
+      </div>
+      {query.isError ? <ErrorState error={query.error} onRetry={onRetry} /> : query.isLoading ? (
+        <div className="chart-empty"><span className="loading-line" /> Checking release status…</div>
+      ) : status ? (
+        <>
+          <div className="detail-grid">
+            <DetailCard icon={<PackageCheck size={17} />} label="Installed version" value={status.current_version} note="Version reported by this deployment." />
+            <DetailCard icon={<RefreshCw size={17} />} label="Latest stable release" value={status.latest_version ?? '—'} note={status.check_status === 'check_failed' ? `Check failed: ${status.error_code ?? 'unknown error'}` : status.check_status === 'not_checked' ? 'Waiting for the first scheduled check.' : status.update_available ? 'A newer release is available.' : 'This deployment is up to date.'} />
+            <DetailCard icon={<Clock3 size={17} />} label="Last checked" value={formatDate(status.checked_at)} note={status.last_successful_check_at ? `Last successful check: ${formatDate(status.last_successful_check_at)}` : 'No successful release check yet.'} />
+            <DetailCard icon={<Activity size={17} />} label="Update job" value={executionStatus ?? 'Not started'} note={status.execution.target_version ? `Target: ${status.execution.target_version}` : status.execution.error_code ?? 'Updates require Platform Admin access.'} />
+          </div>
+          {status.release_url && (
+            <p><a href={status.release_url} target="_blank" rel="noreferrer">View GitHub release</a></p>
+          )}
+          {startError instanceof Error && <p className="form-error" role="alert">{startError.message}</p>}
+          {!status.update_job_configured && <p className="panel-note">The updater job is not configured for this deployment. Redeploy with the current template to enable it.</p>}
+          <button
+            className="button button-secondary"
+            disabled={!canStart}
+            onClick={onStart}
+          >
+            {starting
+              ? 'Starting update…'
+              : updateRunning
+                ? 'Update in progress'
+                : !status.update_job_configured
+                  ? 'Updater not configured'
+                  : status.update_available
+                    ? `Start update to ${status.latest_version}`
+                    : 'No update available'}
+          </button>
+        </>
+      ) : <EmptyState title={t('statusUnknown')} reason="Application release status is unavailable." action="Retry" onAction={onRetry} />}
+    </div>
   )
 }
 

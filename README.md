@@ -2,7 +2,7 @@
 
 A low-cost, read-only operations dashboard for Azure Local clusters. The repository contains a React/TypeScript dashboard, FastAPI service, Azure Resource Graph and Azure Monitor Metrics collector, Azure Table/Blob persistence, Container Apps infrastructure, and GitHub Actions workflows.
 
-> **Implementation status:** this is the working 0.5.0 release, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
+> **Implementation status:** this is the 0.6.0 release candidate, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
 
 ## What works today
 
@@ -35,6 +35,8 @@ See the [portal deployment guide](DEPLOYMENT.md#deploy-a-published-release-with-
 
 Release tags are the exact SemVer version at the top of the released sections in `CHANGELOG.md` (for example, `0.5.0`). Push that tag after aligning the frontend and backend package versions; the Release workflow builds the versioned image in `ghcr.io/buzzict/azure-local-dashboard`, compiles a matching ARM template, and publishes both as a GitHub release. It also updates the CORS-enabled `azuredeploy.json` on `main` so the button loads the same pinned template. Before running it, add a classic personal access token with `write:packages` scope as the repository Actions secret `GHCR_TOKEN`. Make the GHCR package public after its first publication. GitHub release assets follow repository visibility, so the repository must also be public for everyone to use the button. The existing **Deploy** workflow remains available for testing your own Azure environment.
 
+Existing deployments check GitHub for a newer stable release hourly through the scheduled collector. A Platform Admin can review the version and start the dedicated update job from **Collector status**; updates are not applied automatically. See the [deployment guide](DEPLOYMENT.md#release-updates) for the updater identity, required Azure permissions, and behavior.
+
 ## Important capability boundaries
 
 These features are **not implemented yet** and must not be interpreted as collected or supported:
@@ -45,7 +47,7 @@ These features are **not implemented yet** and must not be interpreted as collec
 - Full cluster-configuration screens. User management and audit screens are Platform Admin-only; collector status and storage-threshold settings are available to Operations Admin. Backend authorization remains the enforcement boundary.
 - Password-reset email delivery. A Platform Admin issues a short-lived reset token and must share it through a verified secure channel.
 - Microsoft Entra ID authentication/account linking. A provider interface is present, but only local password authentication is implemented.
-- Private endpoints/VNet integration, Key Vault integration, automated rollback, and real-Azure integration tests.
+- Private endpoints/VNet integration, Key Vault integration, rollback beyond the updater's best-effort restoration of previous container templates, and real-Azure integration tests.
 
 The Azure Local metrics integration is deliberately capability-driven: it intersects the official documented metric catalog with each resource's live metric definitions and keeps dimension-specific time series separate. Insights snapshots and the event-history API are optional and require configured, accessible Log Analytics workspaces. Event queries use exact cluster ARM resource IDs and enforce cluster permissions in the backend; results follow the workspace's retention and ingestion delay. Update visibility uses read-only Azure Local ARM update-summary, update-package, and update-run APIs; the app never invokes update scans or execution. Without recent Insights data, health remains `unknown`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the sources and remaining gaps.
 

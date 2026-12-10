@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "16764192796445641666"
+      "templateHash": "9245113357223927492"
     }
   },
   "parameters": {
@@ -124,8 +124,13 @@
     "summariesContainerName": "summaries",
     "blobContributorRoleId": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
     "tableContributorRoleId": "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3",
+    "jobStartRoleDefinitionGuid": "[guid(subscription().id, 'AzureLocalOperationsMonitorJobStarter')]",
+    "containerAppUpdateRoleDefinitionGuid": "[guid(subscription().id, 'AzureLocalOperationsMonitorUpdater')]",
+    "jobStartRoleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('jobStartRoleDefinitionGuid'))]",
+    "containerAppUpdateRoleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('containerAppUpdateRoleDefinitionGuid'))]",
     "acrResourceName": "[if(empty(parameters('registryName')), 'acrdummy', parameters('registryName'))]",
-    "collectorJobName": "[format('collector-{0}', uniqueString(parameters('appName'), resourceGroup().id))]"
+    "collectorJobName": "[format('collector-{0}', uniqueString(parameters('appName'), resourceGroup().id))]",
+    "updateJobName": "[format('updater-{0}', uniqueString(parameters('appName'), resourceGroup().id))]"
   },
   "resources": [
     {
@@ -280,6 +285,16 @@
       }
     },
     {
+      "condition": "[not(empty(parameters('applicationImage')))]",
+      "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+      "apiVersion": "2023-01-31",
+      "name": "[format('{0}-updater', parameters('appName'))]",
+      "location": "[parameters('location')]",
+      "tags": {
+        "application": "azure-local-operations-monitor"
+      }
+    },
+    {
       "type": "Microsoft.Authorization/roleAssignments",
       "apiVersion": "2022-04-01",
       "scope": "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]",
@@ -307,6 +322,23 @@
       "dependsOn": [
         "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName')))]",
         "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]"
+      ]
+    },
+    {
+      "condition": "[not(empty(parameters('applicationImage')))]",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[resourceId('Microsoft.App/jobs', variables('updateJobName'))]",
+      "name": "[guid(resourceId('Microsoft.App/jobs', variables('updateJobName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), variables('jobStartRoleDefinitionId'))]",
+      "properties": {
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "[variables('jobStartRoleDefinitionId')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName')))]",
+        "[resourceId('Microsoft.App/jobs', variables('updateJobName'))]",
+        "[subscriptionResourceId('Microsoft.Resources/deployments', format('update-roles-{0}', uniqueString(parameters('appName'), resourceGroup().id)))]"
       ]
     },
     {
@@ -383,7 +415,7 @@
                 "cpu": "[json('0.25')]",
                 "memory": "0.5Gi"
               },
-              "env": "[concat(createArray(createObject('name', 'APP_ENV', 'value', 'production'), createObject('name', 'APP_VERSION', 'value', parameters('appVersion')), createObject('name', 'GIT_SHA', 'value', parameters('gitSha')), createObject('name', 'BUILD_TIMESTAMP', 'value', parameters('buildTimestamp')), createObject('name', 'AZURE_CLIENT_ID', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), '2023-01-31').clientId), createObject('name', 'AZURE_TABLE_ENDPOINT', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.table), createObject('name', 'AZURE_BLOB_ENDPOINT', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.blob), createObject('name', 'AZURE_SUBSCRIPTIONS', 'value', join(parameters('monitoringSubscriptionIds'), ',')), createObject('name', 'LOG_ANALYTICS_WORKSPACES', 'value', string(parameters('logAnalyticsWorkspaces'))), createObject('name', 'COLLECTION_INTERVAL_MINUTES', 'value', string(parameters('collectionIntervalMinutes'))), createObject('name', 'UPDATE_COLLECTION_INTERVAL_HOURS', 'value', string(parameters('updateCollectionIntervalHours'))), createObject('name', 'RETENTION_DAYS', 'value', string(parameters('retentionDays')))), if(empty(parameters('bootstrapAdminToken')), createArray(), createArray(createObject('name', 'BOOTSTRAP_ADMIN_TOKEN', 'secretRef', 'bootstrap-admin-token'))))]"
+              "env": "[concat(createArray(createObject('name', 'APP_ENV', 'value', 'production'), createObject('name', 'APP_VERSION', 'value', parameters('appVersion')), createObject('name', 'GIT_SHA', 'value', parameters('gitSha')), createObject('name', 'BUILD_TIMESTAMP', 'value', parameters('buildTimestamp')), createObject('name', 'AZURE_CLIENT_ID', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), '2023-01-31').clientId), createObject('name', 'AZURE_TABLE_ENDPOINT', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.table), createObject('name', 'AZURE_BLOB_ENDPOINT', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.blob), createObject('name', 'AZURE_SUBSCRIPTIONS', 'value', join(parameters('monitoringSubscriptionIds'), ',')), createObject('name', 'LOG_ANALYTICS_WORKSPACES', 'value', string(parameters('logAnalyticsWorkspaces'))), createObject('name', 'COLLECTION_INTERVAL_MINUTES', 'value', string(parameters('collectionIntervalMinutes'))), createObject('name', 'UPDATE_COLLECTION_INTERVAL_HOURS', 'value', string(parameters('updateCollectionIntervalHours'))), createObject('name', 'RETENTION_DAYS', 'value', string(parameters('retentionDays')))), createArray(createObject('name', 'CONTAINER_APPS_UPDATE_JOB_RESOURCE_ID', 'value', if(empty(parameters('applicationImage')), '', resourceId('Microsoft.App/jobs', variables('updateJobName'))))), if(empty(parameters('bootstrapAdminToken')), createArray(), createArray(createObject('name', 'BOOTSTRAP_ADMIN_TOKEN', 'secretRef', 'bootstrap-admin-token'))))]"
             }
           ],
           "scale": {
@@ -522,6 +554,203 @@
         "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]",
         "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), variables('tableContributorRoleId')))]"
       ]
+    },
+    {
+      "condition": "[not(empty(parameters('applicationImage')))]",
+      "type": "Microsoft.App/jobs",
+      "apiVersion": "2024-03-01",
+      "name": "[variables('updateJobName')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "UserAssigned",
+        "userAssignedIdentities": {
+          "[format('{0}', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))))]": {},
+          "[format('{0}', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName'))))]": {}
+        }
+      },
+      "properties": {
+        "environmentId": "[resourceId('Microsoft.App/managedEnvironments', parameters('environmentName'))]",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "manualTriggerConfig": {
+            "parallelism": 1,
+            "replicaCompletionCount": 1
+          },
+          "registries": "[if(empty(parameters('registryName')), createArray(), createArray(createObject('server', format('{0}.azurecr.io', variables('acrResourceName')), 'identity', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))))))]"
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "updater",
+              "image": "[parameters('applicationImage')]",
+              "command": [
+                "python",
+                "-m",
+                "app.update_deployer"
+              ],
+              "resources": {
+                "cpu": "[json('0.25')]",
+                "memory": "0.5Gi"
+              },
+              "env": "[if(empty(parameters('applicationImage')), createArray(), concat(createArray(createObject('name', 'APP_ENV', 'value', 'production'), createObject('name', 'APP_VERSION', 'value', parameters('appVersion')), createObject('name', 'GIT_SHA', 'value', parameters('gitSha')), createObject('name', 'BUILD_TIMESTAMP', 'value', parameters('buildTimestamp')), createObject('name', 'AZURE_CLIENT_ID', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), '2023-01-31').clientId), createObject('name', 'AZURE_TABLE_ENDPOINT', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.table), createObject('name', 'AZURE_BLOB_ENDPOINT', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.blob), createObject('name', 'AZURE_SUBSCRIPTIONS', 'value', join(parameters('monitoringSubscriptionIds'), ',')), createObject('name', 'LOG_ANALYTICS_WORKSPACES', 'value', string(parameters('logAnalyticsWorkspaces'))), createObject('name', 'COLLECTION_INTERVAL_MINUTES', 'value', string(parameters('collectionIntervalMinutes'))), createObject('name', 'UPDATE_COLLECTION_INTERVAL_HOURS', 'value', string(parameters('updateCollectionIntervalHours'))), createObject('name', 'RETENTION_DAYS', 'value', string(parameters('retentionDays')))), createArray(createObject('name', 'UPDATER_IDENTITY_CLIENT_ID', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName'))), '2023-01-31').clientId), createObject('name', 'UPDATE_TARGET_APP_RESOURCE_ID', 'value', resourceId('Microsoft.App/containerApps', parameters('appName'))), createObject('name', 'UPDATE_TARGET_COLLECTOR_JOB_RESOURCE_ID', 'value', resourceId('Microsoft.App/jobs', variables('collectorJobName'))), createObject('name', 'UPDATE_TARGET_UPDATE_JOB_RESOURCE_ID', 'value', resourceId('Microsoft.App/jobs', variables('updateJobName'))))))]"
+            }
+          ]
+        }
+      },
+      "tags": {
+        "application": "azure-local-operations-monitor"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Resources/deployments', format('acr-pull-{0}', uniqueString(parameters('registryName'), parameters('appName'))))]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName')))]",
+        "[resourceId('Microsoft.App/managedEnvironments', parameters('environmentName'))]",
+        "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]",
+        "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), variables('tableContributorRoleId')))]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName')))]"
+      ]
+    },
+    {
+      "condition": "[not(empty(parameters('applicationImage')))]",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[resourceId('Microsoft.App/containerApps', parameters('appName'))]",
+      "name": "[guid(resourceId('Microsoft.App/containerApps', parameters('appName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName'))), variables('containerAppUpdateRoleDefinitionId'))]",
+      "properties": {
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName'))), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "[variables('containerAppUpdateRoleDefinitionId')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.App/containerApps', parameters('appName'))]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName')))]",
+        "[subscriptionResourceId('Microsoft.Resources/deployments', format('update-roles-{0}', uniqueString(parameters('appName'), resourceGroup().id)))]"
+      ]
+    },
+    {
+      "condition": "[not(empty(parameters('applicationImage')))]",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[resourceId('Microsoft.App/jobs', variables('collectorJobName'))]",
+      "name": "[guid(resourceId('Microsoft.App/jobs', variables('collectorJobName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName'))), variables('containerAppUpdateRoleDefinitionId'))]",
+      "properties": {
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName'))), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "[variables('containerAppUpdateRoleDefinitionId')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.App/jobs', variables('collectorJobName'))]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName')))]",
+        "[subscriptionResourceId('Microsoft.Resources/deployments', format('update-roles-{0}', uniqueString(parameters('appName'), resourceGroup().id)))]"
+      ]
+    },
+    {
+      "condition": "[not(empty(parameters('applicationImage')))]",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[resourceId('Microsoft.App/jobs', variables('updateJobName'))]",
+      "name": "[guid(resourceId('Microsoft.App/jobs', variables('updateJobName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName'))), variables('containerAppUpdateRoleDefinitionId'))]",
+      "properties": {
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName'))), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "[variables('containerAppUpdateRoleDefinitionId')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-updater', parameters('appName')))]",
+        "[resourceId('Microsoft.App/jobs', variables('updateJobName'))]",
+        "[subscriptionResourceId('Microsoft.Resources/deployments', format('update-roles-{0}', uniqueString(parameters('appName'), resourceGroup().id)))]"
+      ]
+    },
+    {
+      "condition": "[not(empty(parameters('applicationImage')))]",
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2025-04-01",
+      "name": "[format('update-roles-{0}', uniqueString(parameters('appName'), resourceGroup().id))]",
+      "subscriptionId": "[subscription().subscriptionId]",
+      "location": "[resourceGroup().location]",
+      "properties": {
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "mode": "Incremental",
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2018-05-01/subscriptionDeploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "metadata": {
+            "_generator": {
+              "name": "bicep",
+              "version": "0.49.2.45890",
+              "templateHash": "17531208359257621608"
+            }
+          },
+          "variables": {
+            "jobStartRoleId": "[guid(subscription().id, 'AzureLocalOperationsMonitorJobStarter')]",
+            "containerAppUpdateRoleId": "[guid(subscription().id, 'AzureLocalOperationsMonitorUpdater')]"
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Authorization/roleDefinitions",
+              "apiVersion": "2022-04-01",
+              "name": "[variables('jobStartRoleId')]",
+              "properties": {
+                "roleName": "Azure Local Operations Monitor Job Starter",
+                "description": "Start the Azure Local Operations Monitor release updater job.",
+                "type": "CustomRole",
+                "permissions": [
+                  {
+                    "actions": [
+                      "Microsoft.App/jobs/start/action"
+                    ],
+                    "notActions": [],
+                    "dataActions": [],
+                    "notDataActions": []
+                  }
+                ],
+                "assignableScopes": [
+                  "[subscription().id]"
+                ]
+              }
+            },
+            {
+              "type": "Microsoft.Authorization/roleDefinitions",
+              "apiVersion": "2022-04-01",
+              "name": "[variables('containerAppUpdateRoleId')]",
+              "properties": {
+                "roleName": "Azure Local Operations Monitor Container Image Updater",
+                "description": "Read and update only Azure Local Operations Monitor Container Apps and Jobs.",
+                "type": "CustomRole",
+                "permissions": [
+                  {
+                    "actions": [
+                      "Microsoft.App/containerApps/read",
+                      "Microsoft.App/containerApps/write",
+                      "Microsoft.App/jobs/read",
+                      "Microsoft.App/jobs/write"
+                    ],
+                    "notActions": [],
+                    "dataActions": [],
+                    "notDataActions": []
+                  }
+                ],
+                "assignableScopes": [
+                  "[subscription().id]"
+                ]
+              }
+            }
+          ],
+          "outputs": {
+            "jobStartRoleDefinitionId": {
+              "type": "string",
+              "value": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('jobStartRoleId'))]"
+            },
+            "containerAppUpdateRoleDefinitionId": {
+              "type": "string",
+              "value": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('containerAppUpdateRoleId'))]"
+            }
+          }
+        }
+      }
     },
     {
       "condition": "[not(empty(parameters('registryName')))]",
@@ -726,6 +955,10 @@
     "collectorJobName": {
       "type": "string",
       "value": "[if(empty(parameters('applicationImage')), '', variables('collectorJobName'))]"
+    },
+    "updateJobName": {
+      "type": "string",
+      "value": "[if(empty(parameters('applicationImage')), '', variables('updateJobName'))]"
     }
   }
 }

@@ -17,8 +17,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Scope
 
+from app.container_apps import ContainerAppsJobStarter, ContainerAppsJobStartError
 from app.events import EventQueryError, normalize_event, query_health_events
 from app.monitoring import BlobMonitoringStore, HistoryUnavailable, build_storage_history
+from app.release_updates import (
+    UPDATE_EXECUTION_KEY,
+    application_update_status,
+    claim_update_execution,
+    update_execution_if_request,
+)
 from app.repository import (
     StateRepository,
     create_repository,
@@ -122,6 +129,7 @@ def create_app(
     authentication_provider: AuthenticationProvider | None = None,
     logs_query_client_factory: Callable[[], Any] | None = None,
     arm_json_client_factory: Callable[[], Any] | None = None,
+    job_start_client_factory: Callable[[], Any] | None = None,
 ) -> FastAPI:
     config = settings or Settings.from_env()
     config.validate_runtime()
@@ -144,6 +152,7 @@ def create_app(
     app.state.monitoring_store = monitoring_store
     app.state.logs_query_client_factory = logs_query_client_factory
     app.state.arm_json_client_factory = arm_json_client_factory
+    app.state.job_start_client_factory = job_start_client_factory
 
     def with_live_cluster_status(clusters: list[dict[str, Any]]) -> list[dict[str, Any]]:
         enriched = [dict(cluster) for cluster in clusters]
@@ -516,8 +525,7 @@ def create_app(
             "total_clusters": len(clusters),
             "health_counts": health_counts,
             "stale_clusters": sum(
-                cluster_monitoring_state(item, config.collector_interval_minutes)
-                == "stale"
+                cluster_monitoring_state(item, config.collector_interval_minutes) == "stale"
                 for item in clusters
             ),
             "total_vms": sum_nullable(item.get("vm_count") for item in clusters),
@@ -547,9 +555,8 @@ def create_app(
         require_usable_account(user)
         summary = monitoring_store.read_summary()
         for item in summary.get("clusters", []):
-            if (
-                str(item.get("id", "")).casefold() == cluster_id.casefold()
-                and can_access_cluster(user, cluster_id)
+            if str(item.get("id", "")).casefold() == cluster_id.casefold() and can_access_cluster(
+                user, cluster_id
             ):
                 return with_storage_metrics(with_live_cluster_status([item])[0])
         raise HTTPException(status_code=404, detail="Cluster not found")
@@ -659,8 +666,7 @@ def create_app(
                         node_resource_id,
                     )
         cluster_names = {
-            str(item["id"]).casefold(): str(item.get("name") or item["id"])
-            for item in clusters
+            str(item["id"]).casefold(): str(item.get("name") or item["id"]) for item in clusters
         }
         selected_levels = {
             "critical": ["Critical"],
@@ -858,16 +864,11 @@ def create_app(
         points_by_timestamp: dict[str, dict[str, dict[str, Any]]] = {}
         for series in cluster_series:
             for point in series["points"]:
-                points_by_timestamp.setdefault(point["timestamp"], {})[
-                    series["cluster_id"]
-                ] = point
+                points_by_timestamp.setdefault(point["timestamp"], {})[series["cluster_id"]] = point
 
         fleet_points = []
         for timestamp, cluster_points in sorted(points_by_timestamp.items()):
-            known_points = [
-                cluster_points.get(str(cluster["id"]))
-                for cluster in clusters
-            ]
+            known_points = [cluster_points.get(str(cluster["id"])) for cluster in clusters]
             complete = len(cluster_points) == len(clusters) and all(
                 point is not None
                 and point["used_bytes"] is not None
@@ -914,7 +915,9 @@ def create_app(
             "status": (
                 "partial"
                 if query_failures or has_incomplete_points
-                else "available" if has_values else "empty"
+                else "available"
+                if has_values
+                else "empty"
             ),
             "source": "Azure Monitor Metrics · Volume Size Total/Available",
             "queried_at": utc_now(),
@@ -1087,6 +1090,130 @@ def create_app(
                 if can_access_cluster(user, failure.get("cluster_id", ""))
             ],
             "configured_subscriptions": len(config.subscriptions),
+        }
+
+    @app.get("/api/admin/application-update")
+    def application_update(request: Request) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_role(user, "Platform Admin")
+        status = application_update_status(state_repository, config.app_version)
+        execution = state_repository.get(UPDATE_EXECUTION_KEY)
+        execution_status = execution[0] if execution is not None else {}
+        return {
+            **status,
+            "update_job_configured": bool(config.update_job_resource_id),
+            "execution": {
+                key: execution_status.get(key)
+                for key in (
+                    "status",
+                    "target_version",
+                    "requested_at",
+                    "completed_at",
+                    "error_code",
+                    "execution_id",
+                    "execution_name",
+                )
+            },
+        }
+
+    @app.post("/api/admin/application-update/start", status_code=202)
+    def start_application_update(
+        request: Request,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, Any]:
+        _, actor = authenticated(request, state_repository, config)
+        require_role(actor, "Platform Admin")
+        validate_csrf(request, csrf_header, config)
+        if not config.update_job_resource_id:
+            raise HTTPException(
+                status_code=503,
+                detail="GitHub release updates are not configured for this deployment",
+            )
+
+        release_status = application_update_status(state_repository, config.app_version)
+        target_version = release_status.get("latest_version")
+        if release_status.get("check_status") != "available" or not isinstance(target_version, str):
+            raise HTTPException(
+                status_code=409,
+                detail="There is no verified newer GitHub release to install",
+            )
+
+        request_id = uuid.uuid4().hex
+        requested_at = utc_now()
+        try:
+            claimed = claim_update_execution(
+                state_repository,
+                request_id,
+                actor["id"],
+                target_version,
+                requested_at,
+            )
+        except RuntimeError as error:
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to reserve the application update. Retry shortly.",
+            ) from error
+        if not claimed:
+            raise HTTPException(
+                status_code=409,
+                detail="An application update is already queued or running",
+            )
+
+        try:
+            factory = app.state.job_start_client_factory
+            starter = (
+                factory()
+                if factory is not None
+                else ContainerAppsJobStarter(config.update_job_resource_id)
+            )
+            execution_result = starter.start()
+        except (AzureSdkError, ContainerAppsJobStartError, ValueError) as error:
+            logger.error("Application update job start failed: %s", error.__class__.__name__)
+            update_execution_if_request(
+                state_repository,
+                request_id,
+                {
+                    "status": "failed",
+                    "completed_at": isoformat(utc_now()),
+                    "error_code": "JobStartFailed",
+                },
+                only_if_status="starting",
+            )
+            append_audit(
+                state_repository,
+                request,
+                "application.update_start_failed",
+                target_version,
+                config,
+                actor_id=actor["id"],
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="The application update job could not be started",
+            ) from error
+
+        queued = update_execution_if_request(
+            state_repository,
+            request_id,
+            {
+                "execution_id": execution_result.get("execution_id"),
+                "execution_name": execution_result.get("execution_name"),
+            },
+        )
+        append_audit(
+            state_repository,
+            request,
+            "application.update_started",
+            target_version,
+            config,
+            actor_id=actor["id"],
+        )
+        return {
+            "target_version": target_version,
+            "execution": {
+                key: queued.get(key) if queued else None
+                for key in ("status", "requested_at", "execution_id", "execution_name")
+            },
         }
 
     @app.get("/api/admin/monitoring-settings")
@@ -1407,7 +1534,9 @@ def with_storage_metrics(cluster: dict[str, Any]) -> dict[str, Any]:
             }
             for volume in volumes
             if isinstance(volume, dict)
-        ] if isinstance(volumes, list) else [],
+        ]
+        if isinstance(volumes, list)
+        else [],
     }
 
 

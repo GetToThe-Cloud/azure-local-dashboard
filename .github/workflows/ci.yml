@@ -64,20 +64,117 @@ jobs:
                 for resource in template["resources"]
                 if resource.get("type") in {"Microsoft.App/containerApps", "Microsoft.App/jobs"}
             ]
+            jobs = [
+                resource for resource in app_resources if resource.get("type") == "Microsoft.App/jobs"
+            ]
             collector_job = next(
-                (resource for resource in app_resources if resource.get("type") == "Microsoft.App/jobs"),
+                (resource for resource in jobs if resource.get("name") == "[variables('collectorJobName')]"),
                 None,
             )
-            expected_job_name = (
+            update_job = next(
+                (resource for resource in jobs if resource.get("name") == "[variables('updateJobName')]"),
+                None,
+            )
+            expected_collector_name = (
                 "[format('collector-{0}', uniqueString(parameters('appName'), resourceGroup().id))]"
+            )
+            expected_update_name = (
+                "[format('updater-{0}', uniqueString(parameters('appName'), resourceGroup().id))]"
             )
             if (
                 collector_job is None
-                or collector_job.get("name") != "[variables('collectorJobName')]"
-                or template.get("variables", {}).get("collectorJobName") != expected_job_name
+                or template.get("variables", {}).get("collectorJobName") != expected_collector_name
             ):
                 raise SystemExit(
                     "The collector job name must use the bounded collector-<uniqueString> format."
+                )
+            if (
+                update_job is None
+                or template.get("variables", {}).get("updateJobName") != expected_update_name
+                or update_job.get("properties", {}).get("configuration", {}).get("triggerType")
+                != "Manual"
+            ):
+                raise SystemExit(
+                    "The updater job must use the bounded updater-<uniqueString> format and manual trigger."
+                )
+
+            update_roles_deployment = next(
+                (
+                    resource
+                    for resource in template["resources"]
+                    if resource.get("type") == "Microsoft.Resources/deployments"
+                    and "update-roles-" in resource.get("name", "")
+                ),
+                None,
+            )
+            nested_roles = (
+                update_roles_deployment.get("properties", {})
+                .get("template", {})
+                .get("resources", [])
+                if update_roles_deployment
+                else []
+            )
+            role_actions = {
+                role.get("properties", {}).get("roleName"): role.get("properties", {}).get("permissions", [])
+                for role in nested_roles
+                if role.get("type") == "Microsoft.Authorization/roleDefinitions"
+            }
+            expected_role_actions = {
+                "Azure Local Operations Monitor Job Starter": {
+                    "Microsoft.App/jobs/start/action"
+                },
+                "Azure Local Operations Monitor Container Image Updater": {
+                    "Microsoft.App/containerApps/read",
+                    "Microsoft.App/containerApps/write",
+                    "Microsoft.App/jobs/read",
+                    "Microsoft.App/jobs/write",
+                },
+            }
+            for role_name, expected_actions in expected_role_actions.items():
+                permissions = role_actions.get(role_name, [])
+                if (
+                    len(permissions) != 1
+                    or set(permissions[0].get("actions", [])) != expected_actions
+                    or permissions[0].get("notActions")
+                    or permissions[0].get("dataActions")
+                    or permissions[0].get("notDataActions")
+                ):
+                    raise SystemExit(
+                        f"The {role_name} custom role must retain its exact least-privilege actions."
+                    )
+
+            assignments = [
+                resource
+                for resource in template["resources"]
+                if resource.get("type") == "Microsoft.Authorization/roleAssignments"
+            ]
+            start_assignments = [
+                resource
+                for resource in assignments
+                if resource.get("properties", {}).get("roleDefinitionId")
+                == "[variables('jobStartRoleDefinitionId')]"
+            ]
+            update_assignments = [
+                resource
+                for resource in assignments
+                if resource.get("properties", {}).get("roleDefinitionId")
+                == "[variables('containerAppUpdateRoleDefinitionId')]"
+            ]
+            expected_start_scope = "[resourceId('Microsoft.App/jobs', variables('updateJobName'))]"
+            expected_update_scopes = {
+                "[resourceId('Microsoft.App/containerApps', parameters('appName'))]",
+                "[resourceId('Microsoft.App/jobs', variables('collectorJobName'))]",
+                expected_start_scope,
+            }
+            if (
+                len(start_assignments) != 1
+                or start_assignments[0].get("scope") != expected_start_scope
+                or len(update_assignments) != 3
+                or {resource.get("scope") for resource in update_assignments} != expected_update_scopes
+            ):
+                raise SystemExit(
+                    "Updater role assignments must remain limited to the updater job and "
+                    "the three dashboard Container Apps resources."
                 )
             invalid_dependencies = [
                 dependency
