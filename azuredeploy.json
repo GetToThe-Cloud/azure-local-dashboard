@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "11680437581508046194"
+      "templateHash": "7825569471159774382"
     }
   },
   "parameters": {
@@ -39,25 +39,25 @@
     },
     "applicationImage": {
       "type": "string",
-      "defaultValue": "ghcr.io/buzzict/azure-local-dashboard:0.6.2",
+      "defaultValue": "ghcr.io/buzzict/azure-local-dashboard:0.6.3",
       "metadata": {
         "description": "Container image URI. Leave empty to deploy infrastructure only."
       }
     },
     "appVersion": {
       "type": "string",
-      "defaultValue": "0.6.2",
+      "defaultValue": "0.6.3",
       "metadata": {
         "description": "Image version and commit metadata."
       }
     },
     "gitSha": {
       "type": "string",
-      "defaultValue": "c7f68f14cac7abe799f3ac48c432c6cc7b09d303"
+      "defaultValue": "c5c7241197ee7499268824ac760287e7798ec1df"
     },
     "buildTimestamp": {
       "type": "string",
-      "defaultValue": "2026-12-10T08:04:12.991Z"
+      "defaultValue": "2026-12-10T08:21:59.522Z"
     },
     "monitoringSubscriptionIds": {
       "type": "array",
