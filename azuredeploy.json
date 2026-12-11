@@ -39,14 +39,14 @@
     },
     "applicationImage": {
       "type": "string",
-      "defaultValue": "ghcr.io/buzzict/azure-local-dashboard:0.6.6",
+      "defaultValue": "ghcr.io/buzzict/azure-local-dashboard:0.6.7",
       "metadata": {
         "description": "Container image URI. Leave empty to deploy infrastructure only."
       }
     },
     "appVersion": {
       "type": "string",
-      "defaultValue": "0.6.6",
+      "defaultValue": "0.6.7",
       "metadata": {
         "description": "Image version and commit metadata."
       }

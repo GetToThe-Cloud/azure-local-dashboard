@@ -4,6 +4,17 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-11
+
+### Added
+
+- Add cluster and node metric history charts, expandable node details, and dedicated virtual machine details.
+- Compact historical metric Parquet files daily and read monthly partitions concurrently.
+
+### Fixed
+
+- Normalize the Azure Monitor CPU REST metric name for charts and include cluster and Arc-node alert targets.
+
 ## [0.6.6] - 2026-12-11
 
 ### Added
