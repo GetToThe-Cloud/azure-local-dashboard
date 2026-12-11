@@ -10,7 +10,7 @@ param(
     [string] $ContainerAppsLogAnalyticsWorkspaceResourceId,
     [int] $RetentionDays = 365,
     [int] $CollectionIntervalMinutes = 5,
-    [string] $ImageTag = '0.1.0',
+    [string] $ImageTag = '0.6.6',
     [string] $AdminEmail,
     [string] $AdminDisplayName = 'Platform Administrator',
     [securestring] $AdminPassword

@@ -331,6 +331,56 @@ def test_metric_queries_respect_the_azure_monitor_twenty_name_limit() -> None:
     )
 
 
+def test_metric_queries_use_rest_names_and_request_each_dimension() -> None:
+    definitions = [
+        SimpleNamespace(
+            name=SimpleNamespace(
+                value="Hyper-V Hypervisor Logical Processor\\% Total Run Time",
+                localized_value="Percentage CPU",
+            ),
+            primary_aggregation_type="Maximum",
+            supported_aggregation_types=["Average", "Maximum"],
+            dimensions=[
+                SimpleNamespace(value="ClusterName"),
+                SimpleNamespace(value="ClusterNodeName"),
+            ],
+        ),
+    ]
+
+    class FakeMetrics:
+        def __init__(self) -> None:
+            self.queries: list[dict[str, Any]] = []
+
+        def list(self, **kwargs: Any) -> SimpleNamespace:
+            self.queries.append(kwargs)
+            return SimpleNamespace(value=[])
+
+    metrics = FakeMetrics()
+    monitor = SimpleNamespace(
+        metric_definitions=SimpleNamespace(list=lambda cluster_id: definitions),
+        metrics=metrics,
+    )
+
+    query_cluster_metrics(
+        monitor,  # type: ignore[arg-type]
+        "/clusters/test",
+        datetime(2026, 12, 8, 11, 55, tzinfo=UTC),
+        datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+        5,
+    )
+
+    assert metrics.queries == [
+        {
+            "resource_uri": "/clusters/test",
+            "timespan": "2026-12-08T11:55:00Z/2026-12-08T12:00:00Z",
+            "interval": "PT5M",
+            "metricnames": "Hyper-V Hypervisor Logical Processor\\% Total Run Time",
+            "aggregation": "Average",
+            "filter": "ClusterName eq '*' and ClusterNodeName eq '*'",
+        }
+    ]
+
+
 def test_metric_refresh_preserves_insights_event_freshness_metadata() -> None:
     cluster_summary = {"insights_status": "unconfigured"}
     previous_cluster = {

@@ -24,6 +24,19 @@ import {
 } from './App'
 
 describe('dashboard components', () => {
+  it('formats negative byte measurements without producing an invalid unit', () => {
+    render(
+      <StorageMeter
+        percent={50}
+        usedBytes={-13_743_895_347}
+        totalBytes={1_099_511_627_776}
+        warningThreshold={75}
+        criticalThreshold={85}
+      />,
+    )
+    expect(screen.getByTitle(/-12.8 GiB/)).toBeInTheDocument()
+  })
+
   it('starts a configured release update and prevents duplicate starts while running', () => {
     const onStart = vi.fn()
     const status = {

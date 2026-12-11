@@ -4,6 +4,17 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-11
+
+### Added
+
+- Show Azure Monitor alert instances for authorized clusters alongside, but separately from, Windows health events. Alerts include informational severity and can be filtered by severity and by fired or resolved condition without configuring Log Analytics.
+
+### Fixed
+
+- Query metrics by their Azure Monitor REST names and split them by the dimensions reported by each cluster. Use interval averages for CPU and capacity rather than summing repeated capacity samples.
+- Calculate storage usage from matching total and available measurements per volume, counting shared volumes once. Exclude historical sum-based capacity measurements and correctly format negative byte readings.
+
 ## [0.6.5] - 2026-12-10
 
 ### Added

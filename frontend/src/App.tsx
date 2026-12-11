@@ -256,6 +256,15 @@ type EventsResponse = {
   reason: string | null
 }
 
+type MonitorAlert = {
+  id: string
+  name: string
+  cluster_name: string
+  severity: string
+  condition: string
+  fired_at: string
+}
+
 type StoragePoint = {
   timestamp: string
   used_bytes: number | null
@@ -785,6 +794,7 @@ function App() {
   }
 
   const isClusterRoute = Boolean(clusterId)
+  const alertsPanel = <MonitorAlertsPanel clusterId={eventClusterId} start={historyWindow.start} end={historyWindow.end} />
   const isOverviewRoute = url.pathname === '/' || url.pathname === '/clusters'
   const subscriptions = unique(dashboard.clusters.map((cluster) => cluster.subscription_id))
   const resourceGroups = unique(dashboard.clusters.map((cluster) => cluster.resource_group))
@@ -959,6 +969,7 @@ function App() {
             ) : selectedCluster ? (
               <ClusterDetail
                 cluster={selectedCluster}
+                alertsPanel={alertsPanel}
                 storageThresholds={dashboard.storage_thresholds}
                 history={historyQuery.data?.records ?? []}
                 events={eventsQuery.data}
@@ -1059,6 +1070,7 @@ function App() {
           ) : (
             <UnavailablePage
               path={url.pathname}
+              alertsPanel={alertsPanel}
               onOpenRoute={navigate}
               data={dashboard}
               events={eventsQuery.data}
@@ -1559,6 +1571,55 @@ function SeverityDonut(props: Omit<Parameters<typeof ChartPlaceholder>[0], 'titl
   return <ChartPlaceholder {...props} title="Severity distribution" />
 }
 
+const ALERT_SEVERITIES: Record<string, string> = {
+  Sev0: 'Critical', Sev1: 'Error', Sev2: 'Warning', Sev3: 'Informational', Sev4: 'Verbose',
+}
+
+function MonitorAlertsPanel({ clusterId, start, end }: { clusterId: string; start: Date; end: Date }) {
+  const [condition, setCondition] = useState('Fired')
+  const [severity, setSeverity] = useState('all')
+  const params = new URLSearchParams({ start: start.toISOString(), end: end.toISOString(), condition, severity })
+  if (clusterId) params.set('cluster_id', clusterId)
+  const query = useQuery({
+    queryKey: ['monitor-alerts', params.toString()],
+    queryFn: () => api<{ status: string; alerts: MonitorAlert[]; truncated: boolean }>(`/api/alerts?${params}`),
+    refetchInterval: 5 * 60 * 1000,
+  })
+  return (
+    <section className="detail-panel events-panel" aria-label="Azure Monitor alerts">
+      <div className="panel-title-row"><div>
+        <h2>Azure Monitor alerts</h2>
+        <p>Alert instances fired in the selected time range. Azure retains these for 30 days.</p>
+      </div></div>
+      <div className="filters">
+        <select aria-label="Alert condition" value={condition} onChange={(event) => setCondition(event.target.value)}>
+          <option value="all">All conditions</option><option>Fired</option><option>Resolved</option>
+        </select>
+        <select aria-label="Alert severity" value={severity} onChange={(event) => setSeverity(event.target.value)}>
+          <option value="all">All severities</option>
+          {Object.entries(ALERT_SEVERITIES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </div>
+      {query.isLoading ? <div className="event-empty">Loading alerts…</div>
+        : query.isError ? <ErrorState error={query.error} onRetry={() => void query.refetch()} />
+        : query.data?.status === 'no_clusters' ? <div className="event-empty">No accessible clusters are available.</div>
+        : !query.data?.alerts.length ? <div className="event-empty">No Azure Monitor alerts match this period and these filters.</div>
+        : (
+          <div className="inventory-table">
+            <div className="inventory-row inventory-heading"><span>Alert name</span><span>Severity</span><span>Condition</span><span>Cluster</span><span>Fired at</span></div>
+            {query.data.alerts.map((alert) => (
+              <div className="inventory-row" key={alert.id}>
+                <strong>{alert.name}</strong><span>{ALERT_SEVERITIES[alert.severity] ?? alert.severity}</span>
+                <span>{alert.condition}</span><span>{alert.cluster_name}</span><span>{formatDate(alert.fired_at)}</span>
+              </div>
+            ))}
+            {query.data.truncated && <p role="status">Showing the latest {query.data.alerts.length} matches. Narrow the time range to see more.</p>}
+          </div>
+        )}
+    </section>
+  )
+}
+
 export function EventsTable({
   result,
   intervalMinutes,
@@ -1959,6 +2020,7 @@ export function ClusterTile({
 
 function ClusterDetail({
   cluster,
+  alertsPanel,
   storageThresholds,
   history,
   events,
@@ -1987,6 +2049,7 @@ function ClusterDetail({
   onStoragePoint,
 }: {
   cluster: Cluster
+  alertsPanel: ReactNode
   storageThresholds: StorageThresholds
   history: HistoryRecord[]
   events?: EventsResponse
@@ -2146,7 +2209,7 @@ function ClusterDetail({
           </div>
           <div className="detail-panel">
             <div className="panel-title-row">
-              <div><h2>Latest platform metrics</h2><p>Dimensions remain separate; cluster values are not derived from node or VM series.</p></div>
+              <div><h2>Latest platform metrics</h2><p>Values are per reported node, drive, volume or VM; they are not cluster totals.</p></div>
               <span className="timestamp-label">{t('collected')} {formatDate(cluster.last_collected_at)}</span>
             </div>
             {metricSeries.length === 0 ? (
@@ -2344,6 +2407,7 @@ function ClusterDetail({
           />
         </TabsContent>
         <TabsContent value="events">
+          {alertsPanel}
           <EventsTable
             result={events}
             intervalMinutes={collectionIntervalMinutes}
@@ -2871,6 +2935,7 @@ function AuditPage({
 
 function UnavailablePage({
   path,
+  alertsPanel,
   onOpenRoute,
   data,
   events,
@@ -2895,6 +2960,7 @@ function UnavailablePage({
   applicationUpdateError,
 }: {
   path: string
+  alertsPanel: ReactNode
   onOpenRoute: (path: string) => void
   data: DashboardData
   events?: EventsResponse
@@ -2921,7 +2987,8 @@ function UnavailablePage({
   if (path === '/events') {
     return (
       <>
-        <div className="page-heading"><div><div className="eyebrow">MONITORING</div><h1>Errors & warnings</h1><p className="page-subtitle">Event history for the selected time range.</p></div></div>
+        <div className="page-heading"><div><div className="eyebrow">MONITORING</div><h1>Errors & warnings</h1><p className="page-subtitle">Azure Monitor alerts and Windows health events for the selected time range.</p></div></div>
+        {alertsPanel}
         <EventsTable
           result={events}
           intervalMinutes={data.collection_interval_minutes}
@@ -3520,8 +3587,15 @@ function formatBytes(value: number) {
   if (!Number.isFinite(value)) return '—'
   if (value === 0) return '0 B'
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-  const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1)
-  return `${new Intl.NumberFormat('en-US', { maximumFractionDigits: index === 0 ? 0 : 1 }).format(value / 1024 ** index)} ${units[index]}`
+  const magnitude = Math.abs(value)
+  const index = Math.max(
+    0,
+    Math.min(Math.floor(Math.log(magnitude) / Math.log(1024)), units.length - 1),
+  )
+  const formatted = new Intl.NumberFormat('en-US', {
+    maximumFractionDigits: index === 0 ? 0 : 1,
+  }).format(magnitude / 1024 ** index)
+  return `${value < 0 ? '-' : ''}${formatted} ${units[index]}`
 }
 
 function formatMetric(metric: MetricValue) {

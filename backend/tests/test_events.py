@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 from azure.core.exceptions import HttpResponseError
 from azure.monitor.query import LogsQueryStatus
@@ -32,6 +33,29 @@ def bootstrap_admin(client: TestClient) -> dict[str, Any]:
     )
     assert response.status_code == 200
     return response.json()["user"]
+
+
+def login_restricted_operator(client: TestClient, allowed_id: str) -> None:
+    bootstrap_admin(client)
+    create = client.post(
+        "/api/admin/users",
+        headers={"X-CSRF-Token": client.cookies["ops_csrf"]},
+        json={
+            "email": "operator@example.test",
+            "display_name": "Operator",
+            "password": "Another Safe Password 44!",
+            "role": "Operator",
+            "cluster_permissions": [allowed_id],
+        },
+    )
+    assert create.status_code == 201
+    client.post("/api/auth/logout", headers={"X-CSRF-Token": client.cookies["ops_csrf"]})
+    login = client.post(
+        "/api/auth/login",
+        headers={"X-CSRF-Token": csrf(client)},
+        json={"email": "operator@example.test", "password": "Another Safe Password 44!"},
+    )
+    assert login.status_code == 200
 
 
 class FakeLogsQueryClient:
@@ -268,31 +292,7 @@ def test_events_api_limits_query_to_user_cluster_permissions(
         logs_query_client_factory=lambda: logs_client,
     )
     with TestClient(app) as configured_client:
-        bootstrap_admin(configured_client)
-        create = configured_client.post(
-            "/api/admin/users",
-            headers={"X-CSRF-Token": configured_client.cookies["ops_csrf"]},
-            json={
-                "email": "operator@example.test",
-                "display_name": "Operator",
-                "password": "Another Safe Password 44!",
-                "role": "Operator",
-                "cluster_permissions": [allowed_id],
-            },
-        )
-        assert create.status_code == 201
-        configured_client.post(
-            "/api/auth/logout",
-            headers={"X-CSRF-Token": configured_client.cookies["ops_csrf"]},
-        )
-        configured_client.post(
-            "/api/auth/login",
-            headers={"X-CSRF-Token": csrf(configured_client)},
-            json={
-                "email": "operator@example.test",
-                "password": "Another Safe Password 44!",
-            },
-        )
+        login_restricted_operator(configured_client, allowed_id)
 
         response = configured_client.get("/api/events")
 
@@ -306,6 +306,54 @@ def test_events_api_limits_query_to_user_cluster_permissions(
         assert hidden_id not in logs_client.queries[0]["query"]
         assert hidden_node_id not in logs_client.queries[0]["query"]
         assert logs_client.closed
+
+
+def test_monitor_alerts_without_logs_respect_grants_and_portal_filters(client: TestClient) -> None:
+    state = client.app.state
+    prefix = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.AzureStackHCI/clusters/"
+    allowed, hidden = prefix + "visible", prefix + "hidden"
+    state.monitoring_store.summary["clusters"] = [
+        {"id": allowed, "name": "visible"}, {"id": hidden, "name": "hidden"},
+    ]
+    app = create_app(
+        replace(state.settings, subscriptions=("sub",)), state.repository, state.monitoring_store,
+    )
+    params = {"start": "2026-12-10T09:00:00Z", "end": "2026-12-11T09:00:00Z"}
+    row = {
+        "id": "alert-1", "name": "Memory pressure", "target": allowed.upper(),
+        "condition": "Fired", "severity": "Sev3", "fired_at": "2026-12-11T07:42:00Z",
+    }
+    with (
+        TestClient(app) as api,
+        patch("app.alerts.DefaultAzureCredential"),
+        patch("app.alerts.ResourceGraphClient") as factory,
+    ):
+        graph = factory.return_value.__enter__.return_value
+        graph.resources.return_value.data = [dict(row, id="other", target=hidden), row]
+        assert api.get("/api/alerts", params=params).status_code == 401
+        login_restricted_operator(api, allowed)
+        assert api.get("/api/alerts", params={**params, "cluster_id": hidden}).status_code == 404
+        graph.resources.assert_not_called()
+        response = api.get("/api/alerts", params=params)
+        assert response.status_code == 200
+        assert response.json()["alerts"] == [{
+            "id": "alert-1", "name": "Memory pressure", "cluster_name": "visible",
+            "condition": "Fired", "severity": "Sev3", "fired_at": "2026-12-11T07:42:00Z",
+        }]
+        request = graph.resources.call_args.args[0]
+        assert request.subscriptions == ["sub"]
+        assert allowed.lower() in request.query and hidden.lower() not in request.query
+        assert 'condition =~ "Fired"' in request.query
+        assert "where severity" not in request.query
+        assert all(value in request.query for value in params.values())
+
+        graph.resources.return_value.data = []
+        filters = {**params, "cluster_id": allowed, "condition": "Resolved", "severity": "Sev2"}
+        assert api.get("/api/alerts", params=filters).json()["alerts"] == []
+        query = graph.resources.call_args.args[0].query
+        assert 'condition =~ "Resolved"' in query and 'severity =~ "Sev2"' in query
+        graph.resources.side_effect = HttpResponseError(message="Resource Graph unavailable")
+        assert api.get("/api/alerts", params=params).status_code == 502
 
 
 def test_events_api_surfaces_workspace_query_failures_with_correlation_id(

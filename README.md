@@ -2,7 +2,7 @@
 
 A low-cost, read-only operations dashboard for Azure Local clusters. The repository contains a React/TypeScript dashboard, FastAPI service, Azure Resource Graph and Azure Monitor Metrics collector, Azure Table/Blob persistence, Container Apps infrastructure, and GitHub Actions workflows.
 
-> **Implementation status:** this is the working 0.6.5 release, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
+> **Implementation status:** this is the 0.6.6 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
 
 ## What works today
 
@@ -21,6 +21,7 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - Read-only Azure Local update summaries, update packages, and update-run progress/history from the supported ARM API; collection defaults to every six hours and does not trigger scans, prepare, or apply updates.
 - Live Azure Local ARM cluster status, connectivity, and last-sync metadata on dashboard and cluster detail views, separate from Insights health.
 - On-demand, read-only event history from configured Log Analytics workspaces, filtered by exact cluster grants, time range, and severity.
+- **Errors & warnings** and each cluster's **Events** tab also show Azure Monitor alert instances independently of Log Analytics. Select the same time range and condition as in the Azure portal to compare results. The default condition is **Fired**, with all severities included.
 - English-language, dark-default responsive dashboard with a persistent light/dark switch, URL-backed filters and time range, search, six API-backed KPIs, cluster tiles, freshness indicators, and accessible loading/empty/error states.
 - Cluster detail pages with URL-backed tabs, supported Azure Monitor metric history, Azure Local VM inventory, and optional node, volume, and aggregate VM-state snapshots from Insights.
 - Platform Admin user/audit views and Operations Admin collector/monitoring-settings views; documentation navigation renders repository Markdown.

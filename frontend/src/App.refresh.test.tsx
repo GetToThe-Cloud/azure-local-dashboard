@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
@@ -70,6 +70,12 @@ describe('collector refresh', () => {
         case '/api/dashboard': payload = dashboard(); break
         case '/api/cluster': payload = cluster; break
         case '/api/history': payload = { records: [] }; break
+        case '/api/alerts': payload = {
+          status: 'available', truncated: false, alerts: [{
+            id: 'alert-id', name: 'VM memory pressure', cluster_name: 'Cluster A',
+            severity: 'Sev3', condition: 'Fired', fired_at: '2026-12-10T11:45:00Z',
+          }],
+        }; break
         case '/api/events': payload = { status: 'empty', events: [], warnings: [], reason: null }; break
         case '/api/storage/history':
           payload = { status: 'empty', clusters: [], points: [], warnings: [], reason: null }
@@ -121,6 +127,16 @@ describe('collector refresh', () => {
     const historyCalls = calls('/api/history').length
     expect(clusterCalls).toBeGreaterThan(0)
     expect(historyCalls).toBeGreaterThan(0)
+    expect(screen.getByText('VM memory pressure')).toBeInTheDocument()
+    const alertRow = screen.getByText('VM memory pressure').closest('.inventory-row')
+    expect(alertRow).toHaveTextContent('Informational')
+    expect(alertRow).toHaveTextContent('Fired')
+    const alertRequest = () => new URL(calls('/api/alerts').at(-1)!, window.location.origin).searchParams
+    expect(alertRequest().get('cluster_id')).toBe('cluster-a')
+    expect(alertRequest().get('condition')).toBe('Fired')
+    fireEvent.change(screen.getByLabelText('Alert condition'), { target: { value: 'Resolved' } })
+    await advance(100)
+    expect(alertRequest().get('condition')).toBe('Resolved')
     version = '2026-12-10T12:02:00Z'
     await advance(60_000)
     expect(calls('/api/cluster').length).toBeGreaterThan(clusterCalls)

@@ -44,6 +44,34 @@ def test_only_documented_metrics_exposed_by_resource_are_selected() -> None:
     ]
 
 
+def test_metric_definitions_match_display_names_but_query_rest_names() -> None:
+    definitions = [
+        SimpleNamespace(
+            name=SimpleNamespace(
+                value="Hyper-V Hypervisor Logical Processor\\% Total Run Time",
+                localized_value="Percentage CPU",
+            ),
+            primary_aggregation_type="Maximum",
+            supported_aggregation_types=["Average", "Maximum"],
+        ),
+        SimpleNamespace(
+            name=SimpleNamespace(value="volume size total", localized_value="Volume Size Total"),
+            primary_aggregation_type="Total",
+            supported_aggregation_types=["Average", "Total"],
+        ),
+        SimpleNamespace(
+            name=SimpleNamespace(value="Unknown REST metric", localized_value="Unknown Metric"),
+            primary_aggregation_type="Average",
+            supported_aggregation_types=["Average"],
+        ),
+    ]
+
+    assert documented_metric_names(definitions) == [
+        ("Hyper-V Hypervisor Logical Processor\\% Total Run Time", "Average"),
+        ("volume size total", "Average"),
+    ]
+
+
 def test_new_documented_metric_families_are_selected_without_unknown_metrics() -> None:
     definitions = [
         SimpleNamespace(
@@ -68,7 +96,7 @@ def test_new_documented_metric_families_are_selected_without_unknown_metrics() -
         ),
     ]
     assert documented_metric_names(definitions) == [
-        ("VM Percentage CPU", "Maximum"),
+        ("VM Percentage CPU", "Average"),
         ("Volume Size Available", "Maximum"),
         ("GPU Temperature", "Maximum"),
     ]
@@ -77,7 +105,10 @@ def test_new_documented_metric_families_are_selected_without_unknown_metrics() -
 def test_metric_rows_preserve_aggregation_dimensions_and_timestamp() -> None:
     timestamp = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
     metric = SimpleNamespace(
-        name=SimpleNamespace(value="Percentage CPU"),
+        name=SimpleNamespace(
+            value="Hyper-V Hypervisor Logical Processor\\% Total Run Time",
+            localized_value="Percentage CPU",
+        ),
         unit=SimpleNamespace(value="Percent"),
         timeseries=[
             SimpleNamespace(
@@ -171,6 +202,39 @@ def test_cluster_summary_normalizes_azure_monitor_storage_metric_names() -> None
     assert cluster["used_storage_bytes"] == 600
 
 
+def test_cluster_summary_rejects_legacy_storage_totals_and_maximums() -> None:
+    cluster = summarize_cluster(
+        {
+            "id": "/subscriptions/sub/clusters/c1",
+            "name": "c1",
+        },
+        None,
+        {
+            "volume size total": {"value": 5000, "aggregation": "Total"},
+            "volume size available": {"value": 400, "aggregation": "Maximum"},
+        },
+        storage_rows=[
+            {
+                "timestamp": datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+                "metric_name": "Volume Size Total",
+                "aggregation": "Total",
+                "value": 5000,
+                "dimensions_json": "{}",
+            },
+            {
+                "timestamp": datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+                "metric_name": "Volume Size Available",
+                "aggregation": "Maximum",
+                "value": 400,
+                "dimensions_json": "{}",
+            },
+        ],
+    )
+
+    assert cluster["total_storage_bytes"] is None
+    assert cluster["used_storage_bytes"] is None
+
+
 def test_cluster_summary_aggregates_volume_dimensioned_storage_metrics() -> None:
     timestamp = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
     rows = [
@@ -206,7 +270,10 @@ def test_cluster_summary_aggregates_volume_dimensioned_storage_metrics() -> None
             "name": "c1",
         },
         None,
-        {},
+        {
+            "volume size total": {"value": 5000},
+            "volume size available": {"value": 1000},
+        },
         storage_rows=rows,
     )
 
@@ -285,3 +352,46 @@ def test_storage_history_marks_unpaired_dimensions_unknown() -> None:
     assert points[0]["used_bytes"] is None
     assert points[0]["total_bytes"] is None
     assert points[0]["used_percent"] is None
+
+
+def test_storage_history_deduplicates_shared_volumes_reported_by_multiple_nodes() -> None:
+    timestamp = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    rows = [
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Total",
+            "value": 1000,
+            "dimensions_json": (
+                '{"ClusterName":"cluster-1","ClusterNodeName":"node-01","LUN":"vol-1"}'
+            ),
+        },
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Available",
+            "value": 400,
+            "dimensions_json": (
+                '{"ClusterName":"cluster-1","ClusterNodeName":"node-01","LUN":"vol-1"}'
+            ),
+        },
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Total",
+            "value": 1000,
+            "dimensions_json": (
+                '{"ClusterName":"cluster-1","ClusterNodeName":"node-02","LUN":"vol-1"}'
+            ),
+        },
+        {
+            "timestamp": timestamp,
+            "metric_name": "Volume Size Available",
+            "value": 400,
+            "dimensions_json": (
+                '{"ClusterName":"cluster-1","ClusterNodeName":"node-02","LUN":"vol-1"}'
+            ),
+        },
+    ]
+
+    points = build_storage_history("/clusters/one", "one", rows)
+
+    assert points[0]["total_bytes"] == 1000
+    assert points[0]["used_bytes"] == 600

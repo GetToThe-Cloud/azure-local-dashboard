@@ -20,6 +20,7 @@ from app.monitoring import (
     documented_metric_names,
     last_metric_values,
     latest_metric_series,
+    metric_dimension_filter,
     metric_rows,
     summarize_cluster,
 )
@@ -324,25 +325,32 @@ def query_cluster_metrics(
     interval_minutes: int,
 ) -> list[dict[str, Any]]:
     definitions = list(monitor.metric_definitions.list(cluster_id))
-    supported = documented_metric_names(definitions)
-    if not supported:
+    if not definitions:
         return []
 
-    grouped: dict[str, list[str]] = {}
-    for name, aggregation in supported:
-        grouped.setdefault(aggregation, []).append(name)
+    grouped: dict[tuple[str, str | None], list[str]] = {}
+    for definition in definitions:
+        supported = documented_metric_names([definition])
+        if not supported:
+            continue
+        name, aggregation = supported[0]
+        dimension_filter = metric_dimension_filter(definition)
+        grouped.setdefault((aggregation, dimension_filter), []).append(name)
 
     rows: list[dict[str, Any]] = []
     timespan = f"{isoformat(start)}/{isoformat(end)}"
-    for aggregation, names in grouped.items():
+    for (aggregation, dimension_filter), names in grouped.items():
         for offset in range(0, len(names), METRIC_NAME_BATCH_SIZE):
-            metrics = monitor.metrics.list(
+            query = dict(
                 resource_uri=cluster_id,
                 timespan=timespan,
                 interval=f"PT{interval_minutes}M",
                 metricnames=",".join(names[offset : offset + METRIC_NAME_BATCH_SIZE]),
                 aggregation=aggregation,
             )
+            if dimension_filter:
+                query["filter"] = dimension_filter
+            metrics = monitor.metrics.list(**query)
             rows.extend(metric_rows(cluster_id, list(metrics.value), aggregation))
     return rows
 

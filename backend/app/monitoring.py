@@ -14,20 +14,31 @@ import duckdb
 
 logger = logging.getLogger(__name__)
 
+AVERAGE_METRICS = {
+    "percentage cpu",
+    "percentage cpu guest",
+    "percentage cpu host",
+    "vm percentage cpu",
+    "physicaldisk capacity size total",
+    "physicaldisk capacity size used",
+    "volume size total",
+    "volume size available",
+}
+
 DOCUMENTED_CLUSTER_METRICS = (
     "Percentage CPU",
     "Percentage CPU Guest",
     "Percentage CPU Host",
-    "Cluster node Memory Total",
-    "Cluster node Memory Available",
-    "Cluster node Memory Used",
+    "Memory Total",
+    "Memory Available",
+    "Memory Used",
     "Percentage Memory",
     "Percentage Memory Guest",
     "Percentage Memory Host",
-    "Cluster node Csv cache Read Hit",
-    "Cluster node Csv cache Read Hit rate",
-    "Cluster node Csv cache Read Miss",
-    "Cluster node Storage Degraded",
+    "Csvcache Read Hit",
+    "Csvcache Read Hitrate",
+    "Csvcache Read Miss",
+    "Storage Degraded",
     "Physicaldisk Read Operations/Sec",
     "Physicaldisk Write Operations/Sec",
     "Physicaldisk Read and Write Operations/Sec",
@@ -63,9 +74,9 @@ DOCUMENTED_CLUSTER_METRICS = (
     "VM Memory Pressure",
     "VM Memory Startup",
     "VM Memory Total",
-    "VM network adapter Network In/Sec",
-    "VM network adapter Network Out/Sec",
-    "VM network adapter Network In and Out/Sec",
+    "Vmnetworkadapter Network In/Sec",
+    "Vmnetworkadapter Network Out/Sec",
+    "Vmnetworkadapter Network In and Out/Sec",
     "Percentage GPU",
     "Percentage GPU Memory",
     "GPU Temperature",
@@ -321,15 +332,27 @@ def storage_values_from_metrics(
     latest_metrics: dict[str, dict[str, Any]],
     storage_rows: list[dict[str, Any]] | None = None,
 ) -> tuple[int | float | None, int | float | None]:
+    if storage_rows:
+        for point in reversed(build_storage_history("", "", storage_rows)):
+            used = point["used_bytes"]
+            total = point["total_bytes"]
+            if _valid_storage_values(used, total):
+                return total, used
+        return None, None
+
     values = {
-        name.casefold(): item.get("value")
+        name.casefold(): item
         for name, item in latest_metrics.items()
         if isinstance(item, dict)
     }
-    total = values.get("volume size total")
-    available = values.get("volume size available")
+    total_item = values.get("volume size total", {})
+    available_item = values.get("volume size available", {})
+    total = total_item.get("value")
+    available = available_item.get("value")
     if (
-        type(total) in (int, float)
+        str(total_item.get("aggregation") or "Average").casefold() == "average"
+        and str(available_item.get("aggregation") or "Average").casefold() == "average"
+        and type(total) in (int, float)
         and type(available) in (int, float)
         and math.isfinite(total)
         and math.isfinite(available)
@@ -339,12 +362,6 @@ def storage_values_from_metrics(
     ):
         return total, total - available
 
-    if storage_rows:
-        for point in reversed(build_storage_history("", "", storage_rows)):
-            used = point["used_bytes"]
-            total = point["total_bytes"]
-            if _valid_storage_values(used, total):
-                return total, used
     return None, None
 
 
@@ -412,13 +429,16 @@ def build_storage_history(
     cluster_name: str,
     rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    grouped: dict[tuple[datetime, str], dict[str, float]] = {}
+    grouped: dict[tuple[datetime, tuple[tuple[str, str], ...]], dict[str, list[float]]] = {}
     for row in rows:
         metric_name = {
             "volume size total": "Volume Size Total",
             "volume size available": "Volume Size Available",
         }.get(str(row.get("metric_name", "")).casefold())
         if metric_name is None:
+            continue
+        aggregation = row.get("aggregation")
+        if isinstance(aggregation, str) and aggregation.casefold() != "average":
             continue
         timestamp = row.get("timestamp")
         if isinstance(timestamp, str):
@@ -434,13 +454,30 @@ def build_storage_history(
             timestamp = timestamp.astimezone(UTC)
         dimensions = row.get("dimensions_json") or "{}"
         value = row.get("value")
-        if not isinstance(dimensions, str) or type(value) not in (int, float):
+        if type(value) not in (int, float) or not math.isfinite(value):
             continue
-        grouped.setdefault((timestamp, dimensions), {})[metric_name] = float(value)
+        try:
+            parsed_dimensions = json.loads(dimensions) if isinstance(dimensions, str) else {}
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed_dimensions, dict):
+            continue
+        volume_dimensions = tuple(
+            sorted(
+                (str(name).casefold(), str(dimension_value))
+                for name, dimension_value in parsed_dimensions.items()
+                if str(name).casefold() not in {"clustername", "clusternodename", "cluster"}
+            )
+        )
+        grouped.setdefault((timestamp, volume_dimensions), {}).setdefault(
+            metric_name, []
+        ).append(float(value))
 
     by_timestamp: dict[datetime, list[dict[str, float]]] = {}
     for (timestamp, _), values in grouped.items():
-        by_timestamp.setdefault(timestamp, []).append(values)
+        by_timestamp.setdefault(timestamp, []).append(
+            {name: sum(samples) / len(samples) for name, samples in values.items()}
+        )
 
     points = []
     for timestamp, volume_values in by_timestamp.items():
@@ -490,8 +527,14 @@ def documented_metric_names(definitions: list[Any]) -> list[tuple[str, str]]:
     supported = {name.casefold() for name in DOCUMENTED_CLUSTER_METRICS}
     result: list[tuple[str, str]] = []
     for definition in definitions:
-        name = getattr(getattr(definition, "name", None), "value", None)
-        if not name or name.casefold() not in supported:
+        metric_name = getattr(definition, "name", None)
+        rest_name = getattr(metric_name, "value", None)
+        display_name = (
+            getattr(metric_name, "localized_value", None)
+            or getattr(metric_name, "localizedValue", None)
+            or rest_name
+        )
+        if not rest_name or not display_name or display_name.casefold() not in supported:
             continue
         aggregations = [
             _aggregation_name(item)
@@ -500,14 +543,30 @@ def documented_metric_names(definitions: list[Any]) -> list[tuple[str, str]]:
         primary = _aggregation_name(
             getattr(definition, "primary_aggregation_type", None)
         )
+        if display_name.casefold() in AVERAGE_METRICS and "Average" in aggregations:
+            primary = "Average"
         aggregation = (
             primary
             if primary in aggregations
             else next((item for item in aggregations if item == "Average"), "")
         )
         if aggregation:
-            result.append((name, aggregation))
+            result.append((rest_name, aggregation))
     return result
+
+
+def metric_dimension_filter(definition: Any) -> str | None:
+    dimensions = getattr(definition, "dimensions", None) or []
+    names = []
+    for dimension in dimensions:
+        name = (
+            dimension
+            if isinstance(dimension, str)
+            else getattr(dimension, "value", None)
+        )
+        if name:
+            names.append(str(name))
+    return " and ".join(f"{name} eq '*'" for name in names) or None
 
 
 def _aggregation_name(value: Any) -> str:
@@ -522,7 +581,12 @@ def metric_rows(
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for metric in metrics:
-        metric_name = getattr(getattr(metric, "name", None), "value", None)
+        name = getattr(metric, "name", None)
+        metric_name = (
+            getattr(name, "localized_value", None)
+            or getattr(name, "localizedValue", None)
+            or getattr(name, "value", None)
+        )
         if not metric_name:
             continue
         unit_value = getattr(metric, "unit", None)

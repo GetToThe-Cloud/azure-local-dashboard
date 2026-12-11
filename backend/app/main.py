@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Scope
 
+from app.alerts import AlertCondition, AlertSeverity, query_cluster_alerts
 from app.container_apps import ContainerAppsJobStarter, ContainerAppsJobStartError
 from app.events import EventQueryError, normalize_event, query_health_events
 from app.monitoring import BlobMonitoringStore, HistoryUnavailable, build_storage_history
@@ -648,6 +649,47 @@ def create_app(
             "end": end.astimezone(UTC),
             "records": records,
         }
+
+    @app.get("/api/alerts")
+    def monitor_alerts(
+        request: Request,
+        start: datetime,
+        end: datetime,
+        cluster_id: str | None = Query(default=None, min_length=1),
+        condition: AlertCondition = "Fired",
+        severity: AlertSeverity = "all",
+    ) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_usable_account(user)
+        if start.tzinfo is None or end.tzinfo is None or start >= end:
+            raise HTTPException(status_code=422, detail="A valid timezone-aware range is required")
+        if end - start > timedelta(days=365):
+            raise HTTPException(status_code=422, detail="Alert queries are limited to 365 days")
+        clusters = {
+            item["id"]: item.get("name") or item["id"]
+            for item in monitoring_store.read_summary().get("clusters", [])
+            if can_access_cluster(user, item["id"])
+            and (cluster_id is None or item["id"].casefold() == cluster_id.casefold())
+        }
+        if cluster_id and not clusters:
+            raise HTTPException(status_code=404, detail="Cluster not found")
+        if not config.subscriptions:
+            raise HTTPException(status_code=503, detail="No monitoring subscriptions configured")
+        if not clusters:
+            return {"status": "no_clusters", "alerts": [], "truncated": False}
+        try:
+            alerts, truncated = query_cluster_alerts(
+                config.subscriptions, clusters, start, end, condition, severity
+            )
+        except AzureSdkError as error:
+            code = update_collection_error_code(error)
+            logger.warning("Azure Monitor alerts query failed: %s", code)
+            detail = (
+                "The application identity cannot read Azure Monitor alerts"
+                if code == "PermissionDenied" else "Could not read Azure Monitor alerts"
+            )
+            raise HTTPException(status_code=502, detail=detail) from error
+        return {"status": "available", "alerts": alerts, "truncated": truncated}
 
     @app.get("/api/events")
     def event_history(

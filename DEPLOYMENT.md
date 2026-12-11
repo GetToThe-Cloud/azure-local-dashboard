@@ -44,6 +44,8 @@ The optional workspace parameters enable read-only Azure Local Insights collecti
 
 The dashboard also reads each authorized cluster's current `status`, `connectivityStatus`, and `lastSyncTimestamp` from the Azure Local ARM resource when the dashboard or cluster detail is requested. This live connectivity indicator is separate from the Insights health status and requires read access to the cluster resource.
 
+Azure Monitor alert instances use the existing subscription Reader role, not the Log Analytics workspace role. `/api/alerts` queries Resource Graph on demand for alerts targeting the user's authorized cluster resource IDs. No additional workspace, DCR, alert rule or write permission is needed.
+
 The infrastructure-only deployment mode is also available by omitting `applicationImage`. The two-phase deployment is intentional: it provisions ACR before building and deploying the private image.
 
 ## Container image and configuration
@@ -75,7 +77,7 @@ The release image is public GHCR. If the deployment currently runs an image buil
 
 The 0.5.0 deployment does not yet have the updater job or its managed identity, so it cannot use the in-app update button to install its first 0.6.0 release. After the 0.6.0 release is published, redeploy the current portal template to the same deployment subscription and resource group, using the existing app name and the same monitoring-subscription and workspace settings. The release-pinned template applies the 0.6.0 image and provisions the updater resources in that deployment. The deployment identity must also be able to create the subscription-scoped updater roles and assign them to the Container Apps resources. Keep existing resource names and settings, leave `bootstrapAdminToken` empty, and do not delete the resource group. Verify `/api/version` reports 0.6.0 and **Collector status** shows the updater job configured. Later releases are checked hourly and can be started by a Platform Admin from the **Updates** or **Collector status** page.
 
-If the tenant was originally deployed with `deploy.ps1`, use the current `main` checkout and rerun the same command with the same subscription, resource group, app name, monitoring subscriptions, and workspace settings, adding `-ImageTag '0.6.0'`. This rebuilds the 0.6.0 image in the existing ACR, updates the application and provisions the updater resources; the script detects the existing administrator bootstrap state and will not reset the account. Always pass the image tag explicitly because the script's default tag is older.
+If the tenant was originally deployed with `deploy.ps1`, use the checkout for the target release and rerun the same command with the same subscription, resource group, app name, monitoring subscriptions, and workspace settings. For 0.6.6, the image tag defaults to `0.6.6`. The script rebuilds the image in the existing ACR, updates the application and provisions the updater resources; it detects the existing administrator bootstrap state and will not reset the account.
 
 ## GitHub Actions with OIDC
 
@@ -100,7 +102,7 @@ CI runs the frontend build/linter/audit, backend tests/linter/dependency audit, 
 The README's **Deploy to Azure** button loads the version-pinned `azuredeploy.json` from `raw.githubusercontent.com/GetToThe-Cloud/azure-local-dashboard/main/azuredeploy.json`. This endpoint provides the CORS header required by the Azure portal; GitHub release-asset download URLs do not. The Release workflow updates the file on `main` after publishing the latest release and also attaches the same template to the GitHub release. A new SemVer section merged to `main` starts publication automatically; the workflow may also be dispatched manually from `main`. The version must match the newest SemVer heading in `CHANGELOG.md` (without a `v` prefix), `frontend/package.json`, and `backend/pyproject.toml`. For example, to publish manually:
 
 ```bash
-gh workflow run release.yml --ref main -f release_version=0.6.5
+gh workflow run release.yml --ref main -f release_version=0.6.6
 ```
 
 The workflow builds and pushes `ghcr.io/buzzict/azure-local-dashboard:<version>` and `ghcr.io/buzzict/azure-local-dashboard:latest`, compiles the Bicep template, pins its image and version metadata to that release, creates a GitHub release with the matching changelog notes and `azuredeploy.json` attached, and synchronizes the pinned template to the CORS-enabled `main` URL used by the button. Because the image is in a personal GHCR namespace, create a classic personal access token with only the `write:packages` scope and add it as the repository Actions secret `GHCR_TOKEN`. The workflow uses `GITHUB_TOKEN` separately to publish the GitHub release and update the generated template on `main`; no Azure credentials are needed to publish a release.
