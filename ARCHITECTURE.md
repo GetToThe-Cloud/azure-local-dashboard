@@ -62,6 +62,10 @@ The collector first queries ARM metric definitions and then requests only metric
 
 ## Collection and storage
 
+Cluster detail charts are built from the full authorized metric history, not the latest snapshot. CPU matching accepts both the localized `Percentage CPU` display name and its Azure REST metric name; node and VM charts select series by their reported dimensions. Alert instances are associated with authorized clusters through both cluster resource IDs and their Arc node IDs in `alertTargetIDs`.
+
+Metric files are consolidated per cluster and UTC day: the collector compacts the previous day every 24 hours, and its initial compaction also folds existing batch files into daily Parquet files. Identical time-series rows are deduplicated so compaction retries are safe. History queries list only matching month partitions and download the selected files concurrently.
+
 1. The Container Apps Job queries `Microsoft.AzureStackHCI/clusters` and Azure Local VM instances in the configured subscription scopes using Azure Resource Graph. VM instances are associated using their Arc machine's parent-cluster ID or an unambiguous custom-location Resource Bridge resource group.
 2. For each cluster, it queries available metric definitions and reads supported documented metrics from Azure Monitor Metrics.
 3. Checkpoints are kept in Azure Table Storage. The collector overlaps the previous interval and writes deterministic batch paths so reruns replace the same Parquet batch rather than duplicating it.

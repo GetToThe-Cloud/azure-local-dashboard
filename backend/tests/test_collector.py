@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,6 +9,7 @@ from azure.mgmt.resourcegraph.models import QueryRequest
 
 from app.collector import (
     _collect_insights,
+    compact_metric_history_daily,
     discover_cluster_nodes,
     discover_cluster_virtual_machines,
     discover_clusters,
@@ -18,6 +19,52 @@ from app.collector import (
     update_collection_due,
 )
 from app.monitoring import DOCUMENTED_CLUSTER_METRICS
+from app.repository import SQLiteRepository
+
+
+def test_metric_compaction_runs_once_per_day_and_catches_up(tmp_path: Any) -> None:
+    class FakeMonitoringStore:
+        def __init__(self) -> None:
+            self.history_calls: list[str] = []
+            self.daily_calls: list[tuple[str, date]] = []
+
+        def compact_metrics_history(self, cluster_id: str) -> None:
+            self.history_calls.append(cluster_id)
+
+        def compact_metrics_day(self, cluster_id: str, day: date) -> None:
+            self.daily_calls.append((cluster_id, day))
+
+    repository = SQLiteRepository(str(tmp_path / "compaction.db"))
+    store = FakeMonitoringStore()
+    cluster_ids = ["/clusters/cluster-a"]
+
+    assert compact_metric_history_daily(
+        repository,  # type: ignore[arg-type]
+        store,  # type: ignore[arg-type]
+        cluster_ids,
+        datetime(2026, 12, 10, 12, tzinfo=UTC),
+    ) == []
+    assert store.history_calls == cluster_ids
+    assert repository.get("monitoring:metrics_compacted_through")[0]["day"] == "2026-12-09"
+
+    assert compact_metric_history_daily(
+        repository,  # type: ignore[arg-type]
+        store,  # type: ignore[arg-type]
+        cluster_ids,
+        datetime(2026, 12, 10, 18, tzinfo=UTC),
+    ) == []
+    assert store.daily_calls == []
+
+    assert compact_metric_history_daily(
+        repository,  # type: ignore[arg-type]
+        store,  # type: ignore[arg-type]
+        cluster_ids,
+        datetime(2026, 12, 12, 12, tzinfo=UTC),
+    ) == []
+    assert store.daily_calls == [
+        (cluster_ids[0], date(2026, 12, 10)),
+        (cluster_ids[0], date(2026, 12, 11)),
+    ]
 
 
 def test_cluster_discovery_uses_supported_request_and_paginates() -> None:
@@ -154,6 +201,12 @@ def test_vm_discovery_joins_instance_custom_location_to_cluster_and_paginates() 
                             "vmResourceGroup": "vms",
                             "vmLocation": "westeurope",
                             "provisioningState": "Succeeded",
+                            "vmSize": "Standard_D4s_v3",
+                            "vmCpuCount": 4,
+                            "vmMemoryMB": 8192,
+                            "vmImageId": "/images/ubuntu",
+                            "vmOsType": "Linux",
+                            "vmDataDiskCount": 2,
                         },
                         {
                             "clusterId": "/subscriptions/test/clusters/unmonitored",
@@ -195,6 +248,13 @@ def test_vm_discovery_joins_instance_custom_location_to_cluster_and_paginates() 
                 "resource_group": "vms",
                 "location": "westeurope",
                 "provisioning_state": "Succeeded",
+                "vm_size": "Standard_D4s_v3",
+                "cpu_count": 4,
+                "memory_mb": 8192,
+                "image_id": "/images/ubuntu",
+                "image_name": "ubuntu",
+                "os_type": "Linux",
+                "data_disk_count": 2,
             }
         ],
         cluster_b.casefold(): [
@@ -204,6 +264,13 @@ def test_vm_discovery_joins_instance_custom_location_to_cluster_and_paginates() 
                 "resource_group": "vms-b",
                 "location": "eastus",
                 "provisioning_state": "Succeeded",
+                "vm_size": None,
+                "cpu_count": None,
+                "memory_mb": None,
+                "image_id": None,
+                "image_name": None,
+                "os_type": None,
+                "data_disk_count": None,
             }
         ],
     }
@@ -212,6 +279,9 @@ def test_vm_discovery_joins_instance_custom_location_to_cluster_and_paginates() 
     assert "properties.parentClusterResourceId" in client.requests[0].query
     assert "ExtensibilityResources" in client.requests[0].query
     assert "extendedLocation.name" in client.requests[0].query
+    assert "properties.hardwareProfile.processors" in client.requests[0].query
+    assert "properties.hardwareProfile.memoryMB" in client.requests[0].query
+    assert "properties.storageProfile.imageReference.id" in client.requests[0].query
     assert client.requests[1].options.skip_token == "next-page"
 
 

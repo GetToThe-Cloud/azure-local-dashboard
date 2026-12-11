@@ -37,7 +37,12 @@ def query_cluster_alerts(
                 AlertsManagementResources
                 | where type =~ 'microsoft.alertsmanagement/alerts'
                 | extend e = properties.essentials
-                | project id, name, target = tostring(e.targetResource),
+                | extend alert_targets = array_concat(
+                    pack_array(tostring(e.targetResource)),
+                    coalesce(todynamic(e.alertTargetIDs), dynamic([]))
+                )
+                | mv-expand target = alert_targets to typeof(string)
+                | project id, name, target,
                     severity = tostring(e.severity), condition = tostring(e.monitorCondition),
                     fired_at = todatetime(e.startDateTime)
                 | where target in~ ({literals})
@@ -58,6 +63,7 @@ def query_cluster_alerts(
                         "id": row["id"],
                         "name": row["name"],
                         "cluster_name": cluster_names[target],
+                        "target_resource_id": row["target"],
                         "severity": row["severity"],
                         "condition": row["condition"],
                         "fired_at": row["fired_at"],

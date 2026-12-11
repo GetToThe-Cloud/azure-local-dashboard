@@ -40,6 +40,12 @@ import {
 } from 'recharts'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './components/ui/tabs'
 import { t } from './i18n'
+import {
+  buildMetricHistory,
+  dimensionsLabel,
+  historyMetricOptions,
+  preferredMetricName,
+} from './metricHistory'
 import './App.css'
 
 const DocumentationPage = lazy(() => import('./DocumentationPage'))
@@ -99,6 +105,13 @@ type VirtualMachine = {
   resource_group: string | null
   location: string | null
   provisioning_state: string | null
+  vm_size?: string | null
+  cpu_count?: number | null
+  memory_mb?: number | null
+  image_id?: string | null
+  image_name?: string | null
+  os_type?: string | null
+  data_disk_count?: number | null
 }
 
 type InsightsMetrics = {
@@ -260,6 +273,7 @@ type MonitorAlert = {
   id: string
   name: string
   cluster_name: string
+  target_resource_id: string
   severity: string
   condition: string
   fired_at: string
@@ -523,6 +537,7 @@ function App() {
   const clusterId = url.pathname.startsWith('/clusters/')
     ? decodeURIComponent(url.pathname.slice('/clusters/'.length))
     : ''
+  const virtualMachineId = url.searchParams.get('vm_id') || ''
   const currentTime = useCurrentTime()
 
   const refreshSession = useCallback(async () => {
@@ -592,6 +607,9 @@ function App() {
   const selectedCluster = clusterQuery.data
     ?? dashboard.clusters.find((cluster) => cluster.id.toLowerCase() === clusterId.toLowerCase())
     ?? null
+  const selectedVirtualMachine = selectedCluster?.virtual_machines?.find(
+    (virtualMachine) => virtualMachine.id.toLowerCase() === virtualMachineId.toLowerCase(),
+  ) ?? null
   const historyQuery = useQuery({
     queryKey: ['history', clusterId, historyWindow.start, historyWindow.end, historyWindow.collectionVersion],
     queryFn: () => {
@@ -966,6 +984,31 @@ function App() {
           ) : isClusterRoute ? (
             clusterQuery.isLoading && !selectedCluster ? (
               <DetailSkeleton />
+            ) : virtualMachineId ? (
+              selectedCluster && selectedVirtualMachine ? (
+                <VirtualMachineDetail
+                  cluster={selectedCluster}
+                  virtualMachine={selectedVirtualMachine}
+                  history={historyQuery.data?.records ?? []}
+                  historyLoading={historyQuery.isLoading}
+                  historyError={historyQuery.isError ? historyQuery.error : undefined}
+                  onHistoryRetry={() => void historyQuery.refetch()}
+                  range={range}
+                  onBack={() => navigate(
+                    url.searchParams.get('source') === 'inventory'
+                      ? '/vms'
+                      : `/clusters/${encodeURIComponent(clusterId)}?tab=vms`,
+                  )}
+                  collectionIntervalMinutes={dashboard.collection_interval_minutes}
+                />
+              ) : (
+                <EmptyState
+                  title="Virtual machine unavailable"
+                  reason="This VM is not present in the selected cluster inventory, or the inventory has not been collected."
+                  action="Back to VMs"
+                  onAction={() => navigate('/vms')}
+                />
+              )
             ) : selectedCluster ? (
               <ClusterDetail
                 cluster={selectedCluster}
@@ -1575,6 +1618,123 @@ const ALERT_SEVERITIES: Record<string, string> = {
   Sev0: 'Critical', Sev1: 'Error', Sev2: 'Warning', Sev3: 'Informational', Sev4: 'Verbose',
 }
 
+export function MetricHistoryChart({
+  history,
+  title,
+  description,
+  loading,
+  error,
+  onRetry,
+  preference,
+  nodeName,
+  virtualMachine,
+  showMetricPicker = false,
+}: {
+  history: HistoryRecord[]
+  title: string
+  description: string
+  loading: boolean
+  error: unknown
+  onRetry: () => void
+  preference: 'cpu' | 'vm-cpu' | 'memory' | 'all'
+  nodeName?: string
+  virtualMachine?: VirtualMachine
+  showMetricPicker?: boolean
+}) {
+  const [selectedMetric, setSelectedMetric] = useState('')
+  const metrics = historyMetricOptions(
+    history,
+    nodeName,
+    preference === 'memory',
+    virtualMachine,
+  )
+  const defaultMetric = preferredMetricName(metrics, preference)
+  const metric = metrics.includes(selectedMetric) ? selectedMetric : defaultMetric
+  const chart = metric
+    ? buildMetricHistory(history, metric, nodeName, virtualMachine)
+    : { series: [], data: [] }
+  const unit = chart.series[0]?.unit ?? ''
+  const isPercent = unit.toLowerCase().includes('percent')
+
+  return (
+    <section className="detail-panel chart-panel">
+      <div className="panel-title-row">
+        <div><h2>{title}</h2><p>{description}</p></div>
+        {showMetricPicker && metrics.length > 0 && (
+          <label className="metric-picker">
+            <span>Metric</span>
+            <select
+              aria-label="Metric"
+              value={metric}
+              onChange={(event) => setSelectedMetric(event.target.value)}
+            >
+              {metrics.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+        )}
+      </div>
+      {loading ? (
+        <div className="chart-empty"><span className="loading-line" /> Loading metric history…</div>
+      ) : error ? (
+        <ErrorState error={error} onRetry={onRetry} />
+      ) : !chart.data.length ? (
+        <div className="chart-empty">
+          <Activity size={21} />
+          <span>
+            {nodeName || virtualMachine
+              ? `No historical ${preference === 'memory' ? 'memory' : 'metric'} data is available for ${nodeName ?? virtualMachine?.name} in this period.`
+              : preference === 'memory'
+                ? 'No historical memory data is available for this period.'
+                : 'No metric history is available for this period.'}
+          </span>
+        </div>
+      ) : (
+        <div className="chart-wrap">
+          <ResponsiveContainer width="100%" height="100%">
+            <LineChart data={chart.data}>
+              <CartesianGrid strokeDasharray="3 5" vertical={false} stroke="var(--chart-grid)" />
+              <XAxis dataKey="timestamp" tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 10 }} tickFormatter={formatChartTime} />
+              <YAxis
+                domain={isPercent ? [0, 100] : ['auto', 'auto']}
+                tickLine={false}
+                axisLine={false}
+                tick={{ fill: 'var(--muted)', fontSize: 10 }}
+                tickFormatter={(value: number) => formatMetricHistoryValue(value, unit)}
+              />
+              <Legend verticalAlign="bottom" height={28} wrapperStyle={{ fontSize: 10 }} />
+              <Tooltip
+                contentStyle={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 9, color: 'var(--text)' }}
+                labelStyle={{ color: 'var(--muted)' }}
+                labelFormatter={(value) => formatDate(String(value))}
+                formatter={(value, name) => {
+                  const series = chart.series.find((item) => item.label === String(name))
+                  return [
+                    formatMetricHistoryValue(Number(value), series?.unit ?? unit),
+                    String(name),
+                  ]
+                }}
+              />
+              {chart.series.map((series, index) => (
+                <Line
+                  key={series.key}
+                  type="monotone"
+                  dataKey={series.key}
+                  name={series.label}
+                  stroke={CHART_COLORS[index % CHART_COLORS.length]}
+                  strokeWidth={2}
+                  dot={false}
+                  connectNulls={false}
+                  activeDot={{ r: 4 }}
+                />
+              ))}
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+    </section>
+  )
+}
+
 function MonitorAlertsPanel({ clusterId, start, end }: { clusterId: string; start: Date; end: Date }) {
   const [condition, setCondition] = useState('Fired')
   const [severity, setSeverity] = useState('all')
@@ -1606,11 +1766,13 @@ function MonitorAlertsPanel({ clusterId, start, end }: { clusterId: string; star
         : !query.data?.alerts.length ? <div className="event-empty">No Azure Monitor alerts match this period and these filters.</div>
         : (
           <div className="inventory-table">
-            <div className="inventory-row inventory-heading"><span>Alert name</span><span>Severity</span><span>Condition</span><span>Cluster</span><span>Fired at</span></div>
+            <div className="inventory-row inventory-heading alert-row"><span>Alert name</span><span>Severity</span><span>Condition</span><span>Cluster</span><span>Target</span><span>Fired at</span></div>
             {query.data.alerts.map((alert) => (
-              <div className="inventory-row" key={alert.id}>
+              <div className="inventory-row alert-row" key={alert.id}>
                 <strong>{alert.name}</strong><span>{ALERT_SEVERITIES[alert.severity] ?? alert.severity}</span>
-                <span>{alert.condition}</span><span>{alert.cluster_name}</span><span>{formatDate(alert.fired_at)}</span>
+                <span>{alert.condition}</span><span>{alert.cluster_name}</span>
+                <span>{targetResourceName(alert.target_resource_id ?? '') || alert.cluster_name}</span>
+                <span>{formatDate(alert.fired_at)}</span>
               </div>
             ))}
             {query.data.truncated && <p role="status">Showing the latest {query.data.alerts.length} matches. Narrow the time range to see more.</p>}
@@ -2077,7 +2239,7 @@ function ClusterDetail({
   onStorageRetry: () => void
   onStoragePoint: (timestamp: string) => void
 }) {
-  const cpuHistory = buildCpuHistory(history)
+  const [expandedNodes, setExpandedNodes] = useState<Set<string>>(() => new Set())
   const latestMetricSeries = cluster.latest_metric_series ?? []
   const nodes = cluster.nodes ?? []
   const volumes = cluster.volumes ?? []
@@ -2207,11 +2369,14 @@ function ClusterDetail({
             <DetailCard icon={<Cpu size={17} />} label="Virtual machines" value={formatOptional(cluster.vm_count)} note={`${formatOptional(cluster.running_vm_count)} running · ${cluster.vm_inventory_status === 'available' ? 'Inventory from Azure Resource Graph.' : cluster.vm_states ? 'Aggregated state from event 3003.' : 'VM state counts are unavailable.'}`} />
             <DetailCard icon={<HardDrive size={17} />} label="Storage used" value={formatOptionalBytes(cluster.used_storage_bytes)} note={hasInsightsSnapshot ? `Reported by Insights · ${snapshotTimestampLabel(cluster.insights_event_timestamps?.['3002'], collectionIntervalMinutes)}` : 'Unavailable: no capacity metric in Log Analytics.'} />
           </div>
-          <div className="detail-panel">
-            <div className="panel-title-row">
-              <div><h2>Latest platform metrics</h2><p>Values are per reported node, drive, volume or VM; they are not cluster totals.</p></div>
-              <span className="timestamp-label">{t('collected')} {formatDate(cluster.last_collected_at)}</span>
-            </div>
+          <details className="detail-panel latest-metrics-panel">
+            <summary className="latest-metrics-summary">
+              <ChevronRight className="latest-metrics-chevron" size={14} />
+              <div className="panel-title-row">
+                <div><h2>Latest metric readings (snapshot only)</h2><p>These are point-in-time values, not trends. Use metric history below to review changes over time.</p></div>
+                <span className="timestamp-label">{t('collected')} {formatDate(cluster.last_collected_at)}</span>
+              </div>
+            </summary>
             {metricSeries.length === 0 ? (
               <EmptyState title="No metrics available" reason="Unavailable: Azure Monitor returned no supported metric values." />
             ) : (
@@ -2226,58 +2391,27 @@ function ClusterDetail({
               </div>
             )}
             <DataFreshness source="Azure Monitor Metrics" timestamp={cluster.last_collected_at} intervalMinutes={collectionIntervalMinutes} />
-          </div>
-          <div className="detail-panel chart-panel">
-            <div className="panel-title-row">
-              <div><h2>CPU by dimension</h2><p>Each line preserves the metric dimension and aggregation. Time range: {rangeLabel(range)}.</p></div>
-              <span className="range-chip">{rangeLabel(range)}</span>
-            </div>
-            {historyLoading ? (
-              <div className="chart-empty"><span className="loading-line" /> Loading…</div>
-            ) : historyUnavailable ? (
-              <ErrorState error={historyError} onRetry={onHistoryRetry} />
-            ) : cpuHistory.data.length === 0 ? (
-              <div className="chart-empty"><Activity size={21} /><span>No CPU history is available for this period.</span></div>
-            ) : (
-              <div className="chart-wrap">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={cpuHistory.data}>
-                    <CartesianGrid strokeDasharray="3 5" vertical={false} stroke="var(--chart-grid)" />
-                    <XAxis dataKey="time" tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 10 }} />
-                    <YAxis domain={[0, 100]} tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 10 }} tickFormatter={(value: number) => `${formatNumber(value)}%`} />
-                    <Tooltip
-                      contentStyle={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 9, color: 'var(--text)' }}
-                      labelStyle={{ color: 'var(--muted)' }}
-                      formatter={(value, name) => [`${formatNumber(Number(value))}%`, String(name)]}
-                    />
-                    {cpuHistory.series.map((series, index) => (
-                      <Line
-                        key={series.key}
-                        type="monotone"
-                        dataKey={series.key}
-                        name={series.label}
-                        stroke={CHART_COLORS[index % CHART_COLORS.length]}
-                        strokeWidth={2}
-                        dot={false}
-                        connectNulls={false}
-                        activeDot={{ r: 4 }}
-                        onClick={(point) => onOpenDetail('CPU metric', JSON.stringify(point, null, 2))}
-                      />
-                    ))}
-                  </LineChart>
-                </ResponsiveContainer>
-                <div className="chart-legend">
-                  {cpuHistory.series.map((series, index) => (
-                    <span key={series.key}>
-                      <i style={{ backgroundColor: CHART_COLORS[index % CHART_COLORS.length] }} />
-                      {series.label}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-            <DataFreshness source="Azure Monitor Metrics" timestamp={history.at(-1)?.timestamp ?? cluster.last_collected_at} intervalMinutes={collectionIntervalMinutes} />
-          </div>
+          </details>
+          <MetricHistoryChart
+            history={history}
+            title="Metric history"
+            description={`Select any collected Azure Monitor metric. The default chart is CPU; range: ${rangeLabel(range)}.`}
+            loading={historyLoading}
+            error={historyUnavailable ? historyError : undefined}
+            onRetry={onHistoryRetry}
+            preference="all"
+            showMetricPicker
+          />
+          <MetricHistoryChart
+            history={history}
+            title="Memory usage history"
+            description={`Historical memory measurements for this cluster, split by reported dimensions. Range: ${rangeLabel(range)}.`}
+            loading={historyLoading}
+            error={historyUnavailable ? historyError : undefined}
+            onRetry={onHistoryRetry}
+            preference="memory"
+          />
+          <DataFreshness source="Azure Monitor Metrics" timestamp={history.at(-1)?.timestamp ?? cluster.last_collected_at} intervalMinutes={collectionIntervalMinutes} />
         </TabsContent>
         <TabsContent value="nodes">
           {!hasInsightsSnapshot ? (
@@ -2304,15 +2438,49 @@ function ClusterDetail({
                 ) : (
                   <div className="inventory-table">
                     <div className="inventory-row inventory-heading"><span>Node</span><span>Status</span><span>CPU</span><span>Geheugen</span><span>Uptime</span></div>
-                    {nodes.map((node) => (
-                      <button className="inventory-row inventory-row-button" key={node.name} onClick={() => onOpenDetail(node.name, JSON.stringify(node, null, 2))}>
-                        <span><strong>{node.name}</strong><small>{node.os_version || 'OS version unavailable'}</small></span>
-                        <StatusBadge status={freshHealthStatus(cluster.insights_event_timestamps?.['3000'], node.health_status, collectionIntervalMinutes)} />
-                        <span title={node.cpu_usage_percent === null ? 'Unavailable: no metric in Log Analytics' : undefined}>{node.cpu_usage_percent === null ? '—' : `${formatNumber(node.cpu_usage_percent)}%`}</span>
-                        <span>{formatOptionalBytes(node.used_memory_bytes)} / {formatOptionalBytes(node.total_memory_bytes)}</span>
-                        <span>{formatUptime(node.uptime_seconds)}</span>
-                      </button>
-                    ))}
+                    {nodes.map((node) => {
+                      const expanded = expandedNodes.has(node.name)
+                      const metricPanelId = `node-metrics-${node.name.replace(/[^a-z0-9_-]/gi, '-')}`
+                      return (
+                        <div className="node-row-group" key={node.name}>
+                          <button
+                            className="inventory-row inventory-row-button"
+                            aria-expanded={expanded}
+                            aria-controls={metricPanelId}
+                            aria-label={`${expanded ? 'Collapse' : 'Expand'} node ${node.name}`}
+                            onClick={() => setExpandedNodes((previous) => {
+                              const next = new Set(previous)
+                              if (next.has(node.name)) next.delete(node.name)
+                              else next.add(node.name)
+                              return next
+                            })}
+                          >
+                            <span className="node-name-cell">
+                              <ChevronRight className={expanded ? 'node-chevron expanded' : 'node-chevron'} size={13} />
+                              <span><strong>{node.name}</strong><small>{node.os_version || 'OS version unavailable'}</small></span>
+                            </span>
+                            <StatusBadge status={freshHealthStatus(cluster.insights_event_timestamps?.['3000'], node.health_status, collectionIntervalMinutes)} />
+                            <span title={node.cpu_usage_percent === null ? 'Unavailable: no metric in Log Analytics' : undefined}>{node.cpu_usage_percent === null ? '—' : `${formatNumber(node.cpu_usage_percent)}%`}</span>
+                            <span>{formatOptionalBytes(node.used_memory_bytes)} / {formatOptionalBytes(node.total_memory_bytes)}</span>
+                            <span>{formatUptime(node.uptime_seconds)}</span>
+                          </button>
+                          {expanded && (
+                            <div className="node-metric-panel" id={metricPanelId}>
+                              <MetricHistoryChart
+                                history={history}
+                                title={`${node.name} memory history`}
+                                description={`Historical memory metrics reported for this node. Range: ${rangeLabel(range)}.`}
+                                loading={historyLoading}
+                                error={historyUnavailable ? historyError : undefined}
+                                onRetry={onHistoryRetry}
+                                preference="memory"
+                                nodeName={node.name}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
                   </div>
                 )}
                 <DataFreshness source="Azure Local Insights · event 3000" timestamp={cluster.insights_event_timestamps?.['3000'] ?? null} intervalMinutes={collectionIntervalMinutes} />
@@ -2334,12 +2502,19 @@ function ClusterDetail({
                   <span>Virtual machine</span><span>Resource group</span><span>Location</span><span>Provisioning state</span>
                 </div>
                 {cluster.virtual_machines.map((virtualMachine) => (
-                  <div className="inventory-row vm-cluster-row" key={virtualMachine.id}>
+                  <button
+                    className="inventory-row inventory-row-button vm-cluster-row"
+                    key={virtualMachine.id}
+                    aria-label={`Open ${virtualMachine.name} details`}
+                    onClick={() => onOpenRoute(
+                      `/clusters/${encodeURIComponent(cluster.id)}?tab=vms&vm_id=${encodeURIComponent(virtualMachine.id)}`,
+                    )}
+                  >
                     <span>{virtualMachine.name}</span>
                     <span>{virtualMachine.resource_group ?? 'Unavailable'}</span>
                     <span>{virtualMachine.location ?? 'Unavailable'}</span>
                     <span>{virtualMachine.provisioning_state ?? 'Unavailable'}</span>
-                  </div>
+                  </button>
                 ))}
                 <DataFreshness source="Azure Resource Graph · Azure Local VM instances" timestamp={cluster.vm_inventory_checked_at ?? null} intervalMinutes={collectionIntervalMinutes} />
               </div>
@@ -3078,6 +3253,122 @@ type VmInventoryCluster = Pick<Cluster, 'id' | 'name'> & {
   vm_inventory_checked_at?: string | null
 }
 
+function VirtualMachineDetail({
+  cluster,
+  virtualMachine,
+  history,
+  historyLoading,
+  historyError,
+  onHistoryRetry,
+  range,
+  onBack,
+  collectionIntervalMinutes,
+}: {
+  cluster: Cluster
+  virtualMachine: VirtualMachine
+  history: HistoryRecord[]
+  historyLoading: boolean
+  historyError: unknown
+  onHistoryRetry: () => void
+  range: string
+  onBack: () => void
+  collectionIntervalMinutes: number
+}) {
+  const memoryBytes = typeof virtualMachine.memory_mb === 'number'
+    ? virtualMachine.memory_mb * 1024 * 1024
+    : null
+  return (
+    <section className="page-section">
+      <div className="breadcrumb">
+        <button onClick={onBack}><ArrowLeft size={15} /> Virtual machines</button>
+        <ChevronRight size={14} />
+        <span>{cluster.name}</span>
+        <ChevronRight size={14} />
+        <span>{virtualMachine.name}</span>
+      </div>
+      <div className="detail-heading">
+        <div>
+          <div className="eyebrow">AZURE LOCAL · VIRTUAL MACHINE</div>
+          <h1>{virtualMachine.name}</h1>
+          <p className="page-subtitle">{cluster.name} · {virtualMachine.resource_group ?? 'Resource group unavailable'}</p>
+        </div>
+        <button className="button button-secondary" onClick={onBack}><ArrowLeft size={15} /> Back to VMs</button>
+      </div>
+      <div className="detail-grid vm-detail-grid">
+        <DetailCard
+          icon={<Cpu size={17} />}
+          label="CPU"
+          value={virtualMachine.cpu_count === null || virtualMachine.cpu_count === undefined ? '—' : `${formatNumber(virtualMachine.cpu_count)} vCPU`}
+          note={virtualMachine.vm_size ?? 'CPU configuration unavailable'}
+        />
+        <DetailCard
+          icon={<Activity size={17} />}
+          label="Configured memory"
+          value={formatOptionalBytes(memoryBytes)}
+          note={virtualMachine.memory_mb === null || virtualMachine.memory_mb === undefined ? 'Memory configuration unavailable' : `${formatNumber(virtualMachine.memory_mb)} MB configured`}
+        />
+        <DetailCard
+          icon={<Boxes size={17} />}
+          label="Image"
+          value={virtualMachine.image_name ?? 'Unavailable'}
+          note={virtualMachine.image_id ?? 'Image reference unavailable'}
+        />
+        <DetailCard
+          icon={<CheckCircle2 size={17} />}
+          label="Provisioning"
+          value={virtualMachine.provisioning_state ?? 'Unknown'}
+          note={virtualMachine.os_type ?? 'Operating system type unavailable'}
+        />
+      </div>
+      <div className="detail-panel vm-properties">
+        <div className="panel-title-row"><div><h2>VM properties</h2><p>Configuration reported by the Azure Local VM instance resource.</p></div></div>
+        <dl>
+          <div><dt>Resource ID</dt><dd>{virtualMachine.id}</dd></div>
+          <div><dt>VM size</dt><dd>{virtualMachine.vm_size ?? 'Unavailable'}</dd></div>
+          <div><dt>Data disks</dt><dd>{virtualMachine.data_disk_count === null || virtualMachine.data_disk_count === undefined ? 'Unavailable' : formatNumber(virtualMachine.data_disk_count)}</dd></div>
+          <div><dt>Location</dt><dd>{virtualMachine.location ?? 'Unavailable'}</dd></div>
+        </dl>
+        <DataFreshness
+          source="Azure Resource Graph · Azure Local VM instances"
+          timestamp={cluster.vm_inventory_checked_at ?? null}
+          intervalMinutes={collectionIntervalMinutes}
+        />
+      </div>
+      <MetricHistoryChart
+        history={history}
+        title="CPU history"
+        description={`Azure Monitor measurements for this VM. Range: ${rangeLabel(range)}.`}
+        loading={historyLoading}
+        error={historyError}
+        onRetry={onHistoryRetry}
+        preference="vm-cpu"
+        virtualMachine={virtualMachine}
+      />
+      <MetricHistoryChart
+        history={history}
+        title="Memory history"
+        description={`Azure Monitor memory measurements for this VM. Range: ${rangeLabel(range)}.`}
+        loading={historyLoading}
+        error={historyError}
+        onRetry={onHistoryRetry}
+        preference="memory"
+        virtualMachine={virtualMachine}
+      />
+      <MetricHistoryChart
+        history={history}
+        title="All VM metrics"
+        description="Select any collected Azure Monitor metric associated with this VM."
+        loading={historyLoading}
+        error={historyError}
+        onRetry={onHistoryRetry}
+        preference="all"
+        virtualMachine={virtualMachine}
+        showMetricPicker
+      />
+    </section>
+  )
+}
+
 export function VirtualMachinesOverview({
   clusters,
   totalVms,
@@ -3142,8 +3433,10 @@ export function VirtualMachinesOverview({
             <button
               className="inventory-row inventory-row-button vm-inventory-row"
               key={virtualMachine.id}
-              aria-label={`Open ${virtualMachine.name} in ${cluster.name} cluster details`}
-              onClick={() => onOpenRoute(`/clusters/${encodeURIComponent(cluster.id)}?tab=vms`)}
+              aria-label={`Open ${virtualMachine.name} details`}
+              onClick={() => onOpenRoute(
+                `/clusters/${encodeURIComponent(cluster.id)}?tab=vms&vm_id=${encodeURIComponent(virtualMachine.id)}&source=inventory`,
+              )}
             >
               <span>{virtualMachine.name}</span>
               <span>{cluster.name}</span>
@@ -3428,51 +3721,21 @@ function LoadingCards() {
 
 const CHART_COLORS = ['#2f81f7', '#3fb950', '#d29922', '#a371f7', '#f85149', '#39c5cf']
 
-function dimensionsLabel(raw: string) {
-  try {
-    const dimensions = JSON.parse(raw) as Record<string, unknown>
-    const entries = Object.entries(dimensions)
-    return entries.length
-      ? entries.map(([name, value]) => `${name}: ${String(value)}`).join(' · ')
-      : 'Cluster level'
-  } catch {
-    return 'Dimensions unavailable'
-  }
+function targetResourceName(resourceId: string) {
+  return resourceId.split('/').filter(Boolean).at(-1) ?? ''
 }
 
-function buildCpuHistory(history: HistoryRecord[]) {
-  const seriesByDimensions = new Map<string, { key: string; label: string }>()
-  const dataByTimestamp = new Map<string, Record<string, string | number>>()
-  for (const record of history) {
-    if (
-      record.metric_name !== 'Percentage CPU'
-      || !['Average', 'Maximum'].includes(record.aggregation)
-    ) continue
-    const dimensions = record.dimensions_json || '{}'
-    const seriesId = `${dimensions}\u001f${record.aggregation}`
-    let series = seriesByDimensions.get(seriesId)
-    if (!series) {
-      series = {
-        key: `series_${seriesByDimensions.size}`,
-        label: `${dimensionsLabel(dimensions)} · ${record.aggregation}`,
-      }
-      seriesByDimensions.set(seriesId, series)
-    }
-    let point = dataByTimestamp.get(record.timestamp)
-    if (!point) {
-      point = {
-        time: new Date(record.timestamp).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
-      }
-      dataByTimestamp.set(record.timestamp, point)
-    }
-    point[series.key] = record.value
+function formatMetricHistoryValue(value: number, unit: string) {
+  if (!Number.isFinite(value)) return '—'
+  const normalizedUnit = unit.toLowerCase()
+  if (normalizedUnit.includes('percent')) return `${formatNumber(value)}%`
+  if (normalizedUnit.includes('bytespersecond') || normalizedUnit.includes('bytepersecond')) {
+    return `${formatOptionalBytes(value)}/s`
   }
-  return {
-    series: [...seriesByDimensions.values()],
-    data: [...dataByTimestamp.entries()]
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([, point]) => point),
-  }
+  if (normalizedUnit.includes('byte')) return formatOptionalBytes(value)
+  return unit && normalizedUnit !== 'count'
+    ? `${formatNumber(value)} ${unit}`
+    : formatNumber(value)
 }
 
 function formatUptime(value: number | null) {

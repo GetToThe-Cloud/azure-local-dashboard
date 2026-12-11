@@ -50,6 +50,21 @@ describe('collector refresh', () => {
       total_storage_bytes: null, used_storage_bytes: null, active_errors: null,
       active_warnings: null, current_version: null, update_status: 'unknown',
       last_successful_update_at: null, last_collected_at: version, latest_metrics: {},
+      insights_status: 'available',
+      insights_event_timestamps: { '3000': version },
+      nodes: [{
+        name: 'AZL-N02', health_status: 'healthy', status_codes: [],
+        cpu_usage_percent: 42, total_memory_bytes: 64_000_000_000,
+        used_memory_bytes: 32_000_000_000, uptime_seconds: 3600,
+        logical_processors: 32, os_version: 'Azure Stack HCI',
+      }],
+      virtual_machines: [{
+        id: '/subscriptions/sub/resourceGroups/vms/providers/Microsoft.HybridCompute/machines/vm-host-02',
+        name: 'vm-host-02', resource_group: 'vms', location: 'westeurope',
+        provisioning_state: 'Succeeded', vm_size: 'Standard_D4s_v3',
+        cpu_count: 4, memory_mb: 8192, image_id: '/images/ubuntu',
+        image_name: 'ubuntu', os_type: 'Linux', data_disk_count: 1,
+      }],
     }
     vi.stubGlobal('fetch', vi.fn(async (input: string) => {
       const url = new URL(input, window.location.origin)
@@ -69,10 +84,27 @@ describe('collector refresh', () => {
           break
         case '/api/dashboard': payload = dashboard(); break
         case '/api/cluster': payload = cluster; break
-        case '/api/history': payload = { records: [] }; break
+        case '/api/history': payload = { records: [
+          {
+            timestamp: version, cluster_id: 'cluster-a', metric_name: 'Percentage Memory',
+            unit: 'Percent', aggregation: 'Average', value: 62,
+            dimensions_json: '{"ClusterNodeName":"AZL-N02"}',
+          },
+          {
+            timestamp: version, cluster_id: 'cluster-a', metric_name: 'VM Percentage CPU',
+            unit: 'Percent', aggregation: 'Average', value: 23,
+            dimensions_json: '{"Instance":"vm-host-02"}',
+          },
+          {
+            timestamp: version, cluster_id: 'cluster-a', metric_name: 'VM Memory Used',
+            unit: 'Bytes', aggregation: 'Average', value: 4_294_967_296,
+            dimensions_json: '{"Instance":"vm-host-02"}',
+          },
+        ] }; break
         case '/api/alerts': payload = {
           status: 'available', truncated: false, alerts: [{
             id: 'alert-id', name: 'VM memory pressure', cluster_name: 'Cluster A',
+            target_resource_id: '/subscriptions/sub/machines/AZL-N02',
             severity: 'Sev3', condition: 'Fired', fired_at: '2026-12-10T11:45:00Z',
           }],
         }; break
@@ -155,6 +187,34 @@ describe('collector refresh', () => {
     expect(calls('/api/history').length).toBeGreaterThan(customHistoryCalls)
     expect(refreshedRange.get('start')).toBe(customRange.get('start'))
     expect(refreshedRange.get('end')).toBe(customRange.get('end'))
+
+    await act(async () => {
+      window.history.pushState(null, '', '/clusters/cluster-a?range=1h')
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })
+    await advance(500)
+    const latestMetricPanel = screen.getByText('Latest metric readings (snapshot only)').closest('details')
+    expect(latestMetricPanel).not.toHaveAttribute('open')
+
+    await act(async () => {
+      window.history.pushState(null, '', '/clusters/cluster-a?tab=nodes&range=custom&start=2026-12-01&end=2026-12-02')
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })
+    await advance(500)
+    fireEvent.click(screen.getByRole('button', { name: 'Expand node AZL-N02' }))
+    expect(screen.getByRole('heading', { name: 'AZL-N02 memory history' })).toBeInTheDocument()
+
+    await act(async () => {
+      window.history.pushState(null, '', '/clusters/cluster-a?tab=vms&range=custom&start=2026-12-01&end=2026-12-02')
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })
+    await advance(500)
+    fireEvent.click(screen.getByRole('button', { name: 'Open vm-host-02 details' }))
+    await advance(500)
+    expect(screen.getByRole('heading', { name: 'vm-host-02' })).toBeInTheDocument()
+    expect(screen.getByText('4 vCPU')).toBeInTheDocument()
+    expect(screen.getByText('ubuntu')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'CPU history' })).toBeInTheDocument()
 
     versionUnavailable = true
     await advance(60_000)

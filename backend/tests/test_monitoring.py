@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import io
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 from app.monitoring import (
+    BlobMonitoringStore,
     build_storage_history,
     documented_metric_names,
     last_metric_values,
@@ -285,6 +291,72 @@ def test_blob_partition_date_is_parsed_without_scanning_other_clusters() -> None
     path = "cluster=abc/year=2026/month=12/day=08/metrics-20261208T120000Z.parquet"
     assert parquet_blob_date(path).isoformat() == "2026-12-08"
     assert parquet_blob_date("unrelated/blob.parquet") is None
+
+
+def test_daily_metric_compaction_merges_legacy_files_without_duplicate_rows() -> None:
+    cluster_id = "/subscriptions/sub/clusters/cluster-a"
+    day = datetime(2026, 12, 8, tzinfo=UTC).date()
+    cluster_hash = hashlib.sha256(cluster_id.casefold().encode()).hexdigest()[:32]
+    prefix = f"cluster={cluster_hash}/year=2026/month=12/day=08/"
+    first = {
+        "timestamp": datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+        "cluster_id": cluster_id,
+        "metric_name": "Percentage CPU",
+        "unit": "Percent",
+        "aggregation": "Average",
+        "value": 42.0,
+        "dimensions_json": '{"ClusterNodeName":"node-01"}',
+    }
+    second = {**first, "timestamp": datetime(2026, 12, 8, 12, 5, tzinfo=UTC), "value": 43.0}
+
+    def parquet_bytes(rows: list[dict[str, object]]) -> bytes:
+        output = io.BytesIO()
+        pq.write_table(pa.Table.from_pylist(rows), output, compression="zstd")
+        return output.getvalue()
+
+    class FakeContainer:
+        def __init__(self) -> None:
+            self.blobs = {
+                f"{prefix}metrics-20261208T120000Z.parquet": parquet_bytes([first]),
+                f"{prefix}metrics-20261208T120500Z.parquet": parquet_bytes([first, second]),
+            }
+
+        def list_blobs(self, name_starts_with: str) -> list[SimpleNamespace]:
+            return [
+                SimpleNamespace(name=name)
+                for name in self.blobs
+                if name.startswith(name_starts_with)
+            ]
+
+        def download_blob(self, name: str) -> SimpleNamespace:
+            return SimpleNamespace(readall=lambda: self.blobs[name])
+
+        def delete_blob(self, name: str) -> None:
+            del self.blobs[name]
+
+    container = FakeContainer()
+
+    class FakeBlobClient:
+        def upload_blob(self, payload: bytes, **_: object) -> None:
+            container.blobs[f"{prefix}metrics.parquet"] = payload
+
+    class FakeBlobService:
+        def get_container_client(self, _: str) -> FakeContainer:
+            return container
+
+        def get_blob_client(self, **_: str) -> FakeBlobClient:
+            return FakeBlobClient()
+
+    store = BlobMonitoringStore(None, "metrics", "summary")
+    store._service = FakeBlobService()
+
+    assert store.compact_metrics_day(cluster_id, day) == 2
+    assert list(container.blobs) == [f"{prefix}metrics.parquet"]
+    compacted_rows = pq.read_table(
+        io.BytesIO(container.blobs[f"{prefix}metrics.parquet"])
+    ).to_pylist()
+    assert len(compacted_rows) == 2
+    assert {row["value"] for row in compacted_rows} == {42.0, 43.0}
 
 
 def test_storage_history_sums_exact_volume_measurements_without_interpolation() -> None:

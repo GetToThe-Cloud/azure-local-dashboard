@@ -203,6 +203,12 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
 .panel-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .panel-title-row h2, .detail-panel h2 { margin: 0; font-size: 13px; font-weight: 700; }
 .panel-title-row p { margin: 5px 0 0; color: var(--muted); font-size: 9px; line-height: 1.5; }
+.latest-metrics-summary { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; list-style: none; }
+.latest-metrics-summary::-webkit-details-marker { display: none; }
+.latest-metrics-summary .panel-title-row { flex: 1; }
+.latest-metrics-chevron { flex: none; margin-block-start: 2px; color: var(--muted); transition: transform .15s ease; }
+.latest-metrics-panel[open] .latest-metrics-chevron { transform: rotate(90deg); }
+.latest-metrics-panel[open] > .latest-metrics-summary { margin-block-end: 10px; }
 .text-button { display: inline-flex; align-items: center; gap: 4px; padding: 4px; color: var(--accent); background: transparent; border: 0; font-size: 9px; white-space: nowrap; }
 .text-button:hover { text-decoration: underline; }
 .event-empty, .inline-empty { display: flex; align-items: center; gap: 9px; padding: 18px 6px; margin-block-start: 8px; color: var(--muted); font-size: 10px; }
@@ -356,6 +362,8 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
 .metric-row strong { font-size: 10px; }
 .metric-row small { color: var(--muted); font-size: 8px; }
 .metric-row .metric-dimensions { display: block; margin-block-start: 3px; }
+.metric-picker { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 9px; }
+.metric-picker select { max-width: min(260px, 48vw); min-height: 31px; padding: 5px 8px; color: var(--muted-strong); background: var(--card); border: 1px solid var(--line); border-radius: 7px; font-size: 9px; }
 .chart-panel { min-height: 260px; }
 .chart-wrap { height: 230px; margin-block-start: 11px; }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 7px 13px; margin-block-start: 8px; color: var(--muted); font-size: 8px; }
@@ -371,6 +379,19 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
 .inventory-row .health-badge { width: max-content; }
 .inventory-row-button { width: 100%; background: transparent; border: 0; border-block-start: 1px solid var(--line); }
 .inventory-row-button:hover { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.node-row-group { min-width: 650px; }
+.node-name-cell { display: flex !important; align-items: center; gap: 7px; }
+.node-name-cell > span { display: grid; gap: 3px; }
+.node-chevron { flex: none; color: var(--muted); transition: transform .15s ease; }
+.node-chevron.expanded { transform: rotate(90deg); }
+.node-metric-panel { padding: 8px 12px; border-block-start: 1px solid var(--line); background: color-mix(in srgb, var(--surface-subtle) 55%, transparent); }
+.node-metric-panel .detail-panel { margin: 0; padding: 9px 4px; background: transparent; border: 0; box-shadow: none; }
+.node-metric-panel .chart-wrap { height: 190px; }
+.alert-row { min-width: 900px; grid-template-columns: 1.3fr .7fr .7fr .9fr 1.2fr 1fr; }
+.vm-properties dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 12px 0 0; }
+.vm-properties dl > div { min-width: 0; display: grid; gap: 5px; padding: 9px; background: var(--surface-subtle); border: 1px solid var(--line); border-radius: 8px; }
+.vm-properties dt { color: var(--muted); font-size: 8px; }
+.vm-properties dd { margin: 0; color: var(--muted-strong); font-size: 9px; overflow-wrap: anywhere; }
 .vm-inventory-row { min-width: 960px; grid-template-columns: 1.1fr .9fr 1.1fr .7fr .9fr 18px; }
 .vm-cluster-row { min-width: 720px; grid-template-columns: 1.2fr 1.2fr 1fr 1fr; }
 .event-table-row { min-width: 930px; grid-template-columns: .65fr .9fr .9fr .7fr 2fr .9fr; }
@@ -519,6 +540,7 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
   .tabs-list { width: 100%; }
   .tabs-trigger { padding: 7px 8px; }
   .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .vm-properties dl { grid-template-columns: 1fr; }
   .update-summary-grid { grid-template-columns: 1fr; }
   .detail-card { padding: 10px; }
   .detail-actions .button { min-height: 31px; padding: 6px 8px; }

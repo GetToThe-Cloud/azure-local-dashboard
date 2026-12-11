@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
+import { buildMetricHistory } from './metricHistory'
 import {
   ApplicationUpdatePanel,
   ChartPlaceholder,
@@ -24,6 +25,43 @@ import {
 } from './App'
 
 describe('dashboard components', () => {
+  it('plots Azure CPU REST names and filters memory history to the selected node', () => {
+    const timestamp = '2026-12-10T12:00:00Z'
+    const history = [
+      {
+        timestamp, cluster_id: 'cluster-a',
+        metric_name: 'Hyper-V Hypervisor Logical Processor\\% Total Run Time',
+        unit: 'Percent', aggregation: 'Average', value: 42,
+        dimensions_json: '{"ClusterNodeName":"AZL-N02"}',
+      },
+      {
+        timestamp, cluster_id: 'cluster-a', metric_name: 'Percentage Memory',
+        unit: 'Percent', aggregation: 'Average', value: 68,
+        dimensions_json: '{"ClusterNodeName":"AZL-N02"}',
+      },
+      {
+        timestamp, cluster_id: 'cluster-a', metric_name: 'Percentage Memory',
+        unit: 'Percent', aggregation: 'Average', value: 54,
+        dimensions_json: '{"ClusterNodeName":"AZL-N03"}',
+      },
+      {
+        timestamp, cluster_id: 'cluster-a', metric_name: 'VM Percentage CPU',
+        unit: 'Percent', aggregation: 'Average', value: 25,
+        dimensions_json: '{"Instance":"vm-01"}',
+      },
+    ]
+
+    expect(buildMetricHistory(history, 'Percentage CPU').series).toHaveLength(1)
+    const nodeMemory = buildMetricHistory(history, 'Percentage Memory', 'AZL-N02')
+    expect(nodeMemory.series).toHaveLength(1)
+    expect(nodeMemory.data[0]?.series_0).toBe(68)
+    const vmCpu = buildMetricHistory(history, 'VM Percentage CPU', undefined, {
+      id: '/machines/vm-01',
+      name: 'vm-01',
+    })
+    expect(vmCpu.data[0]?.series_0).toBe(25)
+  })
+
   it('formats negative byte measurements without producing an invalid unit', () => {
     render(
       <StorageMeter
@@ -346,8 +384,11 @@ describe('dashboard components', () => {
     expect(screen.getByText('Cluster A')).toBeInTheDocument()
     expect(screen.getByText('vm-workloads')).toBeInTheDocument()
     expect(screen.getByText('Succeeded')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Open vm-01 in Cluster A cluster details' }))
-    expect(onOpenRoute).toHaveBeenCalledWith(expect.stringContaining('?tab=vms'))
+    fireEvent.click(screen.getByRole('button', { name: 'Open vm-01 details' }))
+    expect(onOpenRoute).toHaveBeenCalledWith(
+      expect.stringContaining('&vm_id=%2Fsubscriptions%2Ftest%2FresourceGroups%2Fvms'),
+    )
+    expect(onOpenRoute.mock.calls[0]?.[0]).toContain('&source=inventory')
   })
 
   it('warns when VM inventory collection fails while retaining previous results', () => {
