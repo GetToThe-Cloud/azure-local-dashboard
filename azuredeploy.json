@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "17907174064951669111"
+      "templateHash": "3926448512688915877"
     }
   },
   "parameters": {
@@ -53,11 +53,11 @@
     },
     "gitSha": {
       "type": "string",
-      "defaultValue": "3c56c6dd364bda694d229c35fe0a6b8236184331"
+      "defaultValue": "8f6f95cd10e59d9af381b92e43563d864c130135"
     },
     "buildTimestamp": {
       "type": "string",
-      "defaultValue": "2026-12-11T09:03:59.806Z"
+      "defaultValue": "2026-12-11T23:35:25.131Z"
     },
     "monitoringSubscriptionIds": {
       "type": "array",
