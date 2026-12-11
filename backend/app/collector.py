@@ -4,7 +4,7 @@ import logging
 import os
 import sys
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from azure.core.exceptions import AzureError, HttpResponseError, ResourceExistsError
@@ -42,6 +42,7 @@ logging.basicConfig(
 logger = logging.getLogger("azure_local_collector")
 METRIC_NAME_BATCH_SIZE = 20
 CLUSTER_NODE_ID_BATCH_SIZE = 100
+METRICS_COMPACTION_KEY = "monitoring:metrics_compacted_through"
 
 
 class CollectorAlreadyRunning(RuntimeError):
@@ -182,6 +183,12 @@ def discover_cluster_virtual_machines(
         )
         | extend provisioningState = tostring(properties.provisioningState)
         | extend customLocationId = tolower(trim_end('/', tostring(extendedLocation.name)))
+        | extend vmSize = tostring(properties.hardwareProfile.vmSize),
+            vmCpuCount = toint(properties.hardwareProfile.processors),
+            vmMemoryMB = tolong(properties.hardwareProfile.memoryMB),
+            vmImageId = tostring(properties.storageProfile.imageReference.id),
+            vmOsType = tostring(properties.storageProfile.osDisk.osType),
+            vmDataDiskCount = array_length(properties.storageProfile.dataDisks)
         | join kind=inner (
             Resources
             | where type =~ 'microsoft.hybridcompute/machines'
@@ -193,6 +200,7 @@ def discover_cluster_virtual_machines(
                 clusterId = tolower(tostring(properties.parentClusterResourceId))
         ) on vmResourceId
         | project id, vmResourceId, vmName, vmResourceGroup, vmLocation, provisioningState,
+            vmSize, vmCpuCount, vmMemoryMB, vmImageId, vmOsType, vmDataDiskCount,
             clusterId, customLocationId
         """,
         options=QueryRequestOptions(top=1000),
@@ -256,6 +264,7 @@ def discover_cluster_virtual_machines(
             or cluster_id.casefold() not in virtual_machines
         ):
             continue
+        image_id = _optional_string(item.get("vmImageId"))
         virtual_machines[cluster_id.casefold()].append(
             {
                 "id": vm_id,
@@ -263,6 +272,13 @@ def discover_cluster_virtual_machines(
                 "resource_group": _optional_string(item.get("vmResourceGroup")),
                 "location": _optional_string(item.get("vmLocation")),
                 "provisioning_state": _optional_string(item.get("provisioningState")),
+                "vm_size": _optional_string(item.get("vmSize")),
+                "cpu_count": _optional_integer(item.get("vmCpuCount")),
+                "memory_mb": _optional_integer(item.get("vmMemoryMB")),
+                "image_id": image_id,
+                "image_name": image_id.rstrip("/").split("/")[-1] if image_id else None,
+                "os_type": _optional_string(item.get("vmOsType")),
+                "data_disk_count": _optional_integer(item.get("vmDataDiskCount")),
             }
         )
     for machines in virtual_machines.values():
@@ -272,6 +288,16 @@ def discover_cluster_virtual_machines(
 
 def _optional_string(value: Any) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _optional_integer(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        integer = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return integer if integer >= 0 else None
 
 
 def checkpoint_window(
@@ -315,6 +341,85 @@ def advance_checkpoint(
         if repository.compare_and_swap(key, value, stored[1]):
             return
     raise RuntimeError("Unable to advance collector checkpoint after concurrent updates")
+
+
+def compact_metric_history_daily(
+    repository: StateRepository,
+    monitoring_store: BlobMonitoringStore,
+    cluster_ids: list[str],
+    now: datetime,
+) -> list[dict[str, str]]:
+    if not cluster_ids:
+        return []
+
+    compact_through = now.astimezone(UTC).date() - timedelta(days=1)
+    stored = repository.get(METRICS_COMPACTION_KEY)
+    last_compacted_day = None
+    if stored:
+        try:
+            last_compacted_day = date.fromisoformat(stored[0]["day"])
+        except (KeyError, TypeError, ValueError):
+            last_compacted_day = None
+
+    failures: list[dict[str, str]] = []
+    if last_compacted_day is None:
+        for cluster_id in cluster_ids:
+            try:
+                monitoring_store.compact_metrics_history(cluster_id)
+            except (AzureError, OSError, RuntimeError, ValueError) as error:
+                code = getattr(getattr(error, "error", None), "code", None)
+                code = code or error.__class__.__name__
+                logger.error(
+                    "Initial metric compaction failed for cluster %s: %s",
+                    cluster_id,
+                    code,
+                )
+                failures.append({"cluster_id": cluster_id, "error": str(code)})
+        if failures:
+            return failures
+        advance_metrics_compaction_checkpoint(repository, compact_through)
+        return []
+
+    day = last_compacted_day + timedelta(days=1)
+    while day <= compact_through:
+        for cluster_id in cluster_ids:
+            try:
+                monitoring_store.compact_metrics_day(cluster_id, day)
+            except (AzureError, OSError, RuntimeError, ValueError) as error:
+                code = getattr(getattr(error, "error", None), "code", None)
+                code = code or error.__class__.__name__
+                logger.error(
+                    "Daily metric compaction failed for cluster %s: %s",
+                    cluster_id,
+                    code,
+                )
+                failures.append({"cluster_id": cluster_id, "error": str(code)})
+        if failures:
+            return failures
+        advance_metrics_compaction_checkpoint(repository, day)
+        day += timedelta(days=1)
+    return []
+
+
+def advance_metrics_compaction_checkpoint(
+    repository: StateRepository,
+    day: date,
+) -> None:
+    value = {"day": day.isoformat()}
+    for _ in range(5):
+        stored = repository.get(METRICS_COMPACTION_KEY)
+        if stored is None:
+            if repository.create(METRICS_COMPACTION_KEY, value):
+                return
+            continue
+        try:
+            if date.fromisoformat(stored[0]["day"]) >= day:
+                return
+        except (KeyError, TypeError, ValueError):
+            pass
+        if repository.compare_and_swap(METRICS_COMPACTION_KEY, value, stored[1]):
+            return
+    raise RuntimeError("Unable to advance metric compaction checkpoint")
 
 
 def query_cluster_metrics(
@@ -558,6 +663,25 @@ def _collect_under_lease(
             clusters.append(cluster_summary)
     finally:
         update_client.close()
+
+    compaction_cluster_ids = {
+        str(resource["id"])
+        for resource in resources
+        if isinstance(resource.get("id"), str)
+    }
+    compaction_cluster_ids.update(
+        str(cluster.get("id"))
+        for cluster in previous_summary.get("clusters", [])
+        if isinstance(cluster.get("id"), str)
+    )
+    failures.extend(
+        compact_metric_history_daily(
+            repository,
+            monitoring_store,
+            sorted(compaction_cluster_ids, key=str.casefold),
+            now,
+        )
+    )
 
     if config.log_analytics_workspaces:
         _collect_insights(

@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -187,6 +188,82 @@ class BlobMonitoringStore:
         )
         return path
 
+    def compact_metrics_day(self, cluster_id: str, day: date) -> int:
+        if self._service is None:
+            raise RuntimeError("Blob storage is required for metric compaction")
+
+        cluster_hash = hashlib.sha256(cluster_id.casefold().encode()).hexdigest()[:32]
+        prefix = (
+            f"cluster={cluster_hash}/year={day:%Y}/month={day:%m}/day={day:%d}/"
+        )
+        canonical_path = f"{prefix}metrics.parquet"
+        container = self._service.get_container_client(self.metric_container)
+        blob_names = sorted(
+            item.name for item in container.list_blobs(name_starts_with=prefix)
+        )
+        if not blob_names or blob_names == [canonical_path]:
+            return 0
+
+        with tempfile.TemporaryDirectory(prefix="ops-compact-") as directory:
+            local_files = []
+            for index, blob_name in enumerate(blob_names):
+                destination = Path(directory) / f"{index}.parquet"
+                destination.write_bytes(container.download_blob(blob_name).readall())
+                local_files.append(str(destination))
+
+            paths = ", ".join(
+                "'" + path.replace("'", "''") + "'" for path in local_files
+            )
+            output_path = Path(directory) / "compacted.parquet"
+            output_sql_path = str(output_path).replace("'", "''")
+            with duckdb.connect(":memory:") as connection:
+                connection.execute(
+                    f"""
+                    COPY (
+                        SELECT DISTINCT timestamp, cluster_id, metric_name, unit,
+                               aggregation, value, dimensions_json
+                        FROM read_parquet([{paths}], union_by_name = true)
+                        ORDER BY timestamp, metric_name, aggregation, dimensions_json
+                    )
+                    TO '{output_sql_path}'
+                    (FORMAT PARQUET, COMPRESSION ZSTD)
+                    """
+                )
+
+            canonical_blob = self._service.get_blob_client(
+                container=self.metric_container,
+                blob=canonical_path,
+            )
+            from azure.storage.blob import ContentSettings
+
+            canonical_blob.upload_blob(
+                output_path.read_bytes(),
+                overwrite=True,
+                content_settings=ContentSettings(content_type="application/vnd.apache.parquet"),
+            )
+            for blob_name in blob_names:
+                if blob_name != canonical_path:
+                    container.delete_blob(blob_name)
+
+        return len(blob_names)
+
+    def compact_metrics_history(self, cluster_id: str) -> list[date]:
+        if self._service is None:
+            raise RuntimeError("Blob storage is required for metric compaction")
+
+        cluster_hash = hashlib.sha256(cluster_id.casefold().encode()).hexdigest()[:32]
+        prefix = f"cluster={cluster_hash}/"
+        container = self._service.get_container_client(self.metric_container)
+        days = {
+            item_date
+            for item in container.list_blobs(name_starts_with=prefix)
+            if (item_date := parquet_blob_date(item.name)) is not None
+        }
+        compacted_days = sorted(days)
+        for day in compacted_days:
+            self.compact_metrics_day(cluster_id, day)
+        return compacted_days
+
     def query_history(
         self,
         cluster_id: str,
@@ -201,39 +278,52 @@ class BlobMonitoringStore:
         if end - start > timedelta(days=365):
             raise ValueError("History requests are limited to 365 days")
 
+        start_utc = start.astimezone(UTC)
+        end_utc = end.astimezone(UTC)
         cluster_hash = hashlib.sha256(cluster_id.casefold().encode()).hexdigest()[:32]
         container = self._service.get_container_client(self.metric_container)
         blobs: list[str] = []
-        for year in range(start.year, end.year + 1):
-            prefix = f"cluster={cluster_hash}/year={year:04d}/"
+        month = date(start_utc.year, start_utc.month, 1)
+        last_month = date(end_utc.year, end_utc.month, 1)
+        while month <= last_month:
+            prefix = (
+                f"cluster={cluster_hash}/year={month:%Y}/month={month:%m}/"
+            )
             for item in container.list_blobs(name_starts_with=prefix):
                 item_date = parquet_blob_date(item.name)
-                if item_date and start.date() <= item_date <= end.date():
+                if item_date and start_utc.date() <= item_date <= end_utc.date():
                     blobs.append(item.name)
+            month = (
+                date(month.year + 1, 1, 1)
+                if month.month == 12
+                else date(month.year, month.month + 1, 1)
+            )
         if not blobs:
             return []
 
         with tempfile.TemporaryDirectory(prefix="ops-history-") as directory:
-            local_files: list[str] = []
-            for index, blob_name in enumerate(blobs):
-                destination = Path(directory) / f"{index}.parquet"
-                payload = container.download_blob(blob_name).readall()
-                destination.write_bytes(payload)
-                local_files.append(str(destination))
+            def download(item: tuple[int, str]) -> tuple[int, bytes]:
+                index, blob_name = item
+                return index, container.download_blob(blob_name).readall()
+
+            local_files = [str(Path(directory) / f"{index}.parquet") for index in range(len(blobs))]
+            with ThreadPoolExecutor(max_workers=min(8, len(blobs))) as executor:
+                for index, payload in executor.map(download, enumerate(blobs)):
+                    Path(local_files[index]).write_bytes(payload)
 
             paths = ", ".join("'" + path.replace("'", "''") + "'" for path in local_files)
             metric_filter = ""
             parameters: list[Any] = [
                 cluster_id,
-                start.astimezone(UTC),
-                end.astimezone(UTC),
+                start_utc,
+                end_utc,
             ]
             if metric_names:
                 placeholders = ", ".join("?" for _ in metric_names)
                 metric_filter = f"AND lower(metric_name) IN ({placeholders})"
                 parameters.extend(name.casefold() for name in metric_names)
             query = f"""
-                SELECT timestamp, cluster_id, metric_name, unit, aggregation,
+                SELECT DISTINCT timestamp, cluster_id, metric_name, unit, aggregation,
                        value, dimensions_json
                 FROM read_parquet([{paths}], union_by_name = true)
                 WHERE lower(cluster_id) = lower(?)
@@ -242,10 +332,7 @@ class BlobMonitoringStore:
                 ORDER BY timestamp, metric_name, aggregation
             """
             with duckdb.connect(":memory:") as connection:
-                cursor = connection.execute(
-                    query,
-                    parameters,
-                )
+                cursor = connection.execute(query, parameters)
                 columns = [description[0] for description in cursor.description]
                 return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 

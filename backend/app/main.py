@@ -665,12 +665,20 @@ def create_app(
             raise HTTPException(status_code=422, detail="A valid timezone-aware range is required")
         if end - start > timedelta(days=365):
             raise HTTPException(status_code=422, detail="Alert queries are limited to 365 days")
-        clusters = {
-            item["id"]: item.get("name") or item["id"]
-            for item in monitoring_store.read_summary().get("clusters", [])
-            if can_access_cluster(user, item["id"])
-            and (cluster_id is None or item["id"].casefold() == cluster_id.casefold())
-        }
+        clusters: dict[str, str] = {}
+        for item in monitoring_store.read_summary().get("clusters", []):
+            item_id = item.get("id")
+            if (
+                not isinstance(item_id, str)
+                or not can_access_cluster(user, item_id)
+                or (cluster_id is not None and item_id.casefold() != cluster_id.casefold())
+            ):
+                continue
+            cluster_name = item.get("name") or item_id
+            clusters[item_id] = cluster_name
+            for node_id in item.get("arc_node_resource_ids", []):
+                if isinstance(node_id, str):
+                    clusters[node_id] = cluster_name
         if cluster_id and not clusters:
             raise HTTPException(status_code=404, detail="Cluster not found")
         if not config.subscriptions:

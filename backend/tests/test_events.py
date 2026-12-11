@@ -312,8 +312,15 @@ def test_monitor_alerts_without_logs_respect_grants_and_portal_filters(client: T
     state = client.app.state
     prefix = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.AzureStackHCI/clusters/"
     allowed, hidden = prefix + "visible", prefix + "hidden"
+    allowed_node = (
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.HybridCompute/machines/node-01"
+    )
+    hidden_node = (
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.HybridCompute/machines/node-02"
+    )
     state.monitoring_store.summary["clusters"] = [
-        {"id": allowed, "name": "visible"}, {"id": hidden, "name": "hidden"},
+        {"id": allowed, "name": "visible", "arc_node_resource_ids": [allowed_node]},
+        {"id": hidden, "name": "hidden", "arc_node_resource_ids": [hidden_node]},
     ]
     app = create_app(
         replace(state.settings, subscriptions=("sub",)), state.repository, state.monitoring_store,
@@ -323,26 +330,53 @@ def test_monitor_alerts_without_logs_respect_grants_and_portal_filters(client: T
         "id": "alert-1", "name": "Memory pressure", "target": allowed.upper(),
         "condition": "Fired", "severity": "Sev3", "fired_at": "2026-12-11T07:42:00Z",
     }
+    node_row = {
+        "id": "alert-node", "name": "Node heartbeat", "target": allowed_node,
+        "condition": "Fired", "severity": "Sev1", "fired_at": "2026-12-11T07:40:00Z",
+    }
     with (
         TestClient(app) as api,
         patch("app.alerts.DefaultAzureCredential"),
         patch("app.alerts.ResourceGraphClient") as factory,
     ):
         graph = factory.return_value.__enter__.return_value
-        graph.resources.return_value.data = [dict(row, id="other", target=hidden), row]
+        graph.resources.return_value.data = [
+            dict(row, id="other", target=hidden),
+            dict(node_row, id="hidden-node", target=hidden_node),
+            row,
+            node_row,
+        ]
         assert api.get("/api/alerts", params=params).status_code == 401
         login_restricted_operator(api, allowed)
         assert api.get("/api/alerts", params={**params, "cluster_id": hidden}).status_code == 404
         graph.resources.assert_not_called()
         response = api.get("/api/alerts", params=params)
         assert response.status_code == 200
-        assert response.json()["alerts"] == [{
-            "id": "alert-1", "name": "Memory pressure", "cluster_name": "visible",
-            "condition": "Fired", "severity": "Sev3", "fired_at": "2026-12-11T07:42:00Z",
-        }]
+        assert response.json()["alerts"] == [
+            {
+                "id": "alert-1",
+                "name": "Memory pressure",
+                "cluster_name": "visible",
+                "target_resource_id": allowed.upper(),
+                "condition": "Fired",
+                "severity": "Sev3",
+                "fired_at": "2026-12-11T07:42:00Z",
+            },
+            {
+                "id": "alert-node",
+                "name": "Node heartbeat",
+                "cluster_name": "visible",
+                "target_resource_id": allowed_node,
+                "condition": "Fired",
+                "severity": "Sev1",
+                "fired_at": "2026-12-11T07:40:00Z",
+            },
+        ]
         request = graph.resources.call_args.args[0]
         assert request.subscriptions == ["sub"]
-        assert allowed.lower() in request.query and hidden.lower() not in request.query
+        assert allowed.lower() in request.query and allowed_node.lower() in request.query
+        assert hidden.lower() not in request.query and hidden_node.lower() not in request.query
+        assert "alertTargetIDs" in request.query
         assert 'condition =~ "Fired"' in request.query
         assert "where severity" not in request.query
         assert all(value in request.query for value in params.values())

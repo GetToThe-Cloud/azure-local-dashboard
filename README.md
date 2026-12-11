@@ -2,7 +2,7 @@
 
 A low-cost, read-only operations dashboard for Azure Local clusters. The repository contains a React/TypeScript dashboard, FastAPI service, Azure Resource Graph and Azure Monitor Metrics collector, Azure Table/Blob persistence, Container Apps infrastructure, and GitHub Actions workflows.
 
-> **Implementation status:** this is the 0.6.6 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
+> **Implementation status:** this is the 0.6.7 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
 
 ## What works today
 
@@ -14,6 +14,7 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - Optional Azure Local Insights queries against explicitly configured Log Analytics workspaces. When Insights and its DCR are already enabled, documented events provide node snapshots, aggregate VM states, volume capacity, cluster health counts, and cluster CPU/memory snapshots.
 - Read-only Azure Local VM inventory from Resource Graph, associated to clusters through each VM's Arc parent-cluster resource ID; the list includes VM name, resource group, location, and provisioning state when available.
 - Zstandard-compressed Parquet metric files in date- and cluster-hash-partitioned Blob paths, incremental checkpoints, idempotent batch writes, and a renewable Blob lease to prevent overlapping collectors.
+- Daily Parquet compaction that merges completed collector batches per cluster/day, plus parallel history-file reads to keep metric charts responsive.
 - Summary JSON for dashboard loading, a DuckDB-backed, cluster-authorized metric-history endpoint, and a 365-day maximum query range.
 - The dashboard checks for new collector results every minute while the tab is active and refreshes the affected views automatically; it also checks when the tab regains focus.
 - A storage-history endpoint that displays per-cluster `Volume Size Total` and `Volume Size Available` measurements even when timestamps do not align across the fleet; incomplete fleet totals remain unavailable.
@@ -24,6 +25,7 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - **Errors & warnings** and each cluster's **Events** tab also show Azure Monitor alert instances independently of Log Analytics. Select the same time range and condition as in the Azure portal to compare results. The default condition is **Fired**, with all severities included.
 - English-language, dark-default responsive dashboard with a persistent light/dark switch, URL-backed filters and time range, search, six API-backed KPIs, cluster tiles, freshness indicators, and accessible loading/empty/error states.
 - Cluster detail pages with URL-backed tabs, supported Azure Monitor metric history, Azure Local VM inventory, and optional node, volume, and aggregate VM-state snapshots from Insights.
+- Cluster memory and selectable metric-history charts, expandable per-node memory trends, and VM detail pages with reported CPU, memory, image, OS, and VM metric history.
 - Platform Admin user/audit views and Operations Admin collector/monitoring-settings views; documentation navigation renders repository Markdown.
 - Per-VM power and health states remain unavailable unless a supported source reports them; the dashboard does not infer them from provisioning state.
 - Scale-to-zero Container App, scheduled Container Apps Job, managed identity, storage lifecycle policy, Docker build, Bicep, deployment script, CI scanning, and OIDC deployment workflow.
