@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -18,19 +19,22 @@ from app.release_updates import (
     application_update_status,
     fetch_latest_release,
     refresh_release_status,
+    validate_release_image_manifest,
     version_tuple,
     write_state,
 )
 from app.repository import SQLiteRepository
 from app.security import isoformat
 from app.update_deployer import (
-    IMAGE_REPOSITORY,
     UpdateDeploymentError,
     UpdateTarget,
     apply_release_update,
     resource_matches,
     update_container_template,
 )
+
+IMAGE_REPOSITORY = "ghcr.io/buzzict/azure-local-dashboard"
+PINNED_IMAGE = f"{IMAGE_REPOSITORY}@sha256:{'a' * 64}"
 
 
 def _release(version: str) -> dict[str, str]:
@@ -88,20 +92,23 @@ def test_fetch_latest_release_validates_github_response(monkeypatch: pytest.Monk
     assert timeout == 10
 
 
-def test_release_workflow_publishes_version_and_latest_image_tags() -> None:
+def test_release_workflow_publishes_digest_pinned_image_without_rebuilding_versions() -> None:
     repository_root = Path(__file__).resolve().parents[2]
     workflow = (repository_root / ".github/workflows/release.yml").read_text(
         encoding="utf-8"
     )
-    publish_step = workflow.split(
-        "name: Build and publish public-ready container image", maxsplit=1
-    )[1].split("name: Publish GitHub release", maxsplit=1)[0]
+    image_job = workflow.split("\n  image:\n", maxsplit=1)[1].split("\n  publish:\n")[0]
+    publish_job = workflow.split("\n  publish:\n", maxsplit=1)[1]
 
-    version_tag = (
-        "ghcr.io/buzzict/azure-local-dashboard:${{ steps.release.outputs.version }}"
-    )
-    assert version_tag in publish_step
-    assert "ghcr.io/buzzict/azure-local-dashboard:latest" in publish_step
+    assert "contents: write" not in image_job
+    assert "secrets.GHCR_TOKEN" not in publish_job
+    assert "steps.existing.outputs.digest == ''" in image_job
+    assert "actions/attest-build-provenance@" in image_job
+    assert "applicationImage: image" in publish_job
+    assert "azuredeploy.json image.json" in publish_job
+    for line in workflow.splitlines():
+        if "uses:" in line:
+            assert re.search(r"@[0-9a-f]{40}\b", line), line
 
 
 def test_release_status_is_cached_for_one_hour_and_tracks_newer_release(tmp_path: Any) -> None:
@@ -245,7 +252,7 @@ def test_update_applies_versioned_image_to_all_targets_and_records_status(tmp_pa
     write_state(
         repository,
         UPDATE_EXECUTION_KEY,
-        {"request_id": "request-1", "status": "queued", "target_version": "0.6.0"},
+        {"request_id": "request-1", "status": "queued", "target_version": "0.6.2"},
     )
     targets = [
         UpdateTarget(
@@ -273,6 +280,7 @@ def test_update_applies_versioned_image_to_all_targets_and_records_status(tmp_pa
         targets,
         arm,  # type: ignore[arg-type]
         lambda: _release("0.6.2"),
+        lambda version: PINNED_IMAGE,
     )
 
     assert result["status"] == "succeeded"
@@ -282,7 +290,7 @@ def test_update_applies_versioned_image_to_all_targets_and_records_status(tmp_pa
         assert resource_matches(
             resource,
             target.container_name,
-            f"{IMAGE_REPOSITORY}:0.6.2",
+            PINNED_IMAGE,
             "0.6.2",
         )
     assert repository.get(UPDATE_EXECUTION_KEY)[0]["status"] == "succeeded"
@@ -320,6 +328,7 @@ def test_update_rolls_back_targets_after_partial_failure(tmp_path: Any) -> None:
             targets,
             arm,  # type: ignore[arg-type]
             lambda: _release("0.6.0"),
+            lambda version: PINNED_IMAGE,
         )
 
     for target in targets:
@@ -331,6 +340,56 @@ def test_update_rolls_back_targets_after_partial_failure(tmp_path: Any) -> None:
             "0.5.0",
         )
     assert repository.get(UPDATE_EXECUTION_KEY)[0]["status"] == "failed"
+
+
+def test_update_refuses_a_release_other_than_the_approved_version(tmp_path: Any) -> None:
+    repository = SQLiteRepository(str(tmp_path / "update-approved.db"))
+    write_state(
+        repository,
+        UPDATE_EXECUTION_KEY,
+        {"request_id": "request-3", "status": "queued", "target_version": "0.6.0"},
+    )
+    target = UpdateTarget(
+        "/subscriptions/one/resourceGroups/rg/providers/Microsoft.App/containerApps/app",
+        "dashboard",
+    )
+    arm = FakeArmClient({target.resource_id: _resource(target.resource_id, "dashboard")})
+
+    with pytest.raises(UpdateDeploymentError, match="ReleaseChangedSinceApproval"):
+        apply_release_update(
+            repository,
+            "0.5.0",
+            [target],
+            arm,  # type: ignore[arg-type]
+            lambda: _release("0.6.1"),
+            lambda version: PINNED_IMAGE,
+        )
+
+    assert arm.resources[target.resource_id]["properties"]["template"]["containers"][0][
+        "image"
+    ] == f"{IMAGE_REPOSITORY}:0.5.0"
+    stored = repository.get(UPDATE_EXECUTION_KEY)[0]
+    assert stored["status"] == "failed"
+    assert stored["error_code"] == "ReleaseChangedSinceApproval"
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        {"version": "0.6.0", "image": f"{IMAGE_REPOSITORY}:0.6.0"},
+        {"version": "0.6.0", "image": f"ghcr.io/attacker/image@sha256:{'a' * 64}"},
+        {"version": "0.6.1", "image": PINNED_IMAGE},
+        {"version": "0.6.0", "image": f"{PINNED_IMAGE}\n"},
+        ["not", "an", "object"],
+    ],
+)
+def test_release_image_manifest_requires_digest_pinned_release_image(manifest: Any) -> None:
+    with pytest.raises(ReleaseCheckError, match="InvalidReleaseImageManifest"):
+        validate_release_image_manifest(manifest, "0.6.0")
+    assert (
+        validate_release_image_manifest({"version": "0.6.0", "image": PINNED_IMAGE}, "0.6.0")
+        == PINNED_IMAGE
+    )
 
 
 class FakeJobStarter:
@@ -376,7 +435,7 @@ def test_platform_admin_can_start_one_update_job(
                 "email": "admin@example.test",
                 "display_name": "Platform Admin",
                 "password": "Correct Horse Battery 42!",
-                "bootstrap_token": "test-bootstrap-token",
+                "bootstrap_token": "test-bootstrap-token-with-32-characters",
             },
         )
         assert bootstrap.status_code == 200
@@ -438,7 +497,7 @@ def test_application_update_endpoint_is_platform_admin_only(client: TestClient) 
                 "email": "admin@example.test",
                 "display_name": "Platform Admin",
                 "password": "Correct Horse Battery 42!",
-                "bootstrap_token": "test-bootstrap-token",
+                "bootstrap_token": "test-bootstrap-token-with-32-characters",
             },
         )
         assert bootstrap.status_code == 200

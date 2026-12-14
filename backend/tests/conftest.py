@@ -37,7 +37,7 @@ def client(tmp_path: Any) -> TestClient:
         app_version="0.6.1",
         git_sha="test",
         build_timestamp="test",
-        bootstrap_admin_token="test-bootstrap-token",
+        bootstrap_admin_token="test-bootstrap-token-with-32-characters",
         public_origin=None,
         database_path=str(tmp_path / "test.db"),
         table_endpoint=None,

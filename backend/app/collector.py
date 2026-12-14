@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -128,9 +129,7 @@ def discover_cluster_nodes(
     }
     for offset in range(0, len(cluster_ids), CLUSTER_NODE_ID_BATCH_SIZE):
         cluster_batch = cluster_ids[offset : offset + CLUSTER_NODE_ID_BATCH_SIZE]
-        resource_literals = ", ".join(
-            "'" + cluster_id.replace("'", "''") + "'" for cluster_id in cluster_batch
-        )
+        resource_literals = ", ".join(json.dumps(cluster_id) for cluster_id in cluster_batch)
         request = QueryRequest(
             subscriptions=list(subscriptions),
             query=(
