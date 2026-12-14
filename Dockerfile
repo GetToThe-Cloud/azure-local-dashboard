@@ -1,4 +1,4 @@
-FROM node:22-alpine AS frontend
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS frontend
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
@@ -6,7 +6,7 @@ COPY frontend/ ./
 COPY ARCHITECTURE.md CHANGELOG.md DEPLOYMENT.md /src/
 RUN npm run build
 
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 LABEL org.opencontainers.image.source="https://github.com/GetToThe-Cloud/azure-local-dashboard"
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
@@ -17,9 +17,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     STATIC_DIR=/app/static
 WORKDIR /app/backend
-COPY backend/pyproject.toml ./pyproject.toml
+COPY backend/requirements.lock ./requirements.lock
+RUN python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements.lock
 COPY backend/app ./app
-RUN python -m pip install --no-cache-dir .
 COPY --from=frontend /src/frontend/dist /app/static
 RUN groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --home-dir /app app \

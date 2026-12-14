@@ -10,18 +10,18 @@ This release is an implementation foundation and has not undergone an independen
 - Sessions use random bearer tokens; only SHA-256 token digests are persisted. Cookies are HTTP-only, `SameSite=Lax`, path `/`, and `Secure` in production.
 - Session lifetime is eight hours. Logout, administrator revocation, and password reset revoke the stored session records.
 - Mutating authenticated requests require a same-origin `Origin` check where supplied, a double-submit CSRF token, and a CSRF hash bound to the session. Login and bootstrap use double-submit CSRF before a session exists.
-- Login attempts are limited per source IP and accounts are locked after five failed passwords for 15 minutes. Unknown-account password verification uses a dummy Argon2id hash to reduce account enumeration through timing.
-- The first administrator is created exactly once using a high-entropy deployment secret. The deployment script removes the bootstrap secret after the account is established.
+- Login, bootstrap, and password-reset attempts are limited per source IP, and accounts are locked after five failed passwords for 15 minutes. In production the source IP is the rightmost public `X-Forwarded-For` address appended by Container Apps ingress; client-supplied entries to its left are ignored, so the limit cannot be bypassed by forging the header. Unknown-account password verification uses a dummy Argon2id hash to reduce account enumeration through timing.
+- The first administrator is created exactly once using a deployment secret of at least 32 characters. The deployment script removes the bootstrap secret after the account is established.
 - Password-reset tokens are random, stored by digest, expire after 30 minutes, and are one-use. They are issued by Platform Admin and must be transferred through a verified secure channel; no email provider is configured.
 
 The authentication provider is replaceable through a Python protocol, but only local accounts are implemented. Entra integration must use validated Microsoft identity tokens and an explicit account-linking workflow; matching email addresses alone is not sufficient.
 
 ## Authorization
 
-- Only `Platform Admin` manages accounts and reads authentication audit records.
+- Only `Platform Admin` manages accounts and reads authentication audit records. The last enabled Platform Admin cannot be demoted or disabled.
 - `Platform Admin`, `Operations Admin`, `Operator`, and `Viewer` roles are represented in backend user records.
 - Cluster grants are exact ARM resource IDs. The dashboard, detail, and history endpoints check the grant server-side; inaccessible clusters return 404 to avoid confirming their existence.
-- The current deployment script grants the app identity subscription-level Reader on configured monitoring subscriptions. Remove subscriptions from configuration and role assignments when they are no longer monitored.
+- The current deployment script grants the app identity subscription-level Reader on configured monitoring subscriptions. Set `monitoringResourceGroupIds` to assign Reader only to specific resource groups instead. Remove subscriptions from configuration and role assignments when they are no longer monitored.
 - Azure Local update visibility uses only ARM GET requests for update summaries, update resources, and update runs. The collector does not call `checkUpdates`, `prepare`, or `apply`; update state is read at the configured interval and cluster RBAC is enforced before data is returned.
 - Optional Insights collection grants the app identity Log Analytics Reader at each configured workspace only. The collector uses read-only KQL against documented event IDs and does not create or modify workspaces, DCRs, or cluster resources. Workspace access-control mode and cross-subscription role assignment must be checked during deployment.
 - The event-history endpoint uses that workspace-scoped identity for read-only KQL. It filters exact cluster resource IDs after applying the user's backend cluster grants; event messages and raw properties are returned only for those authorized clusters.
@@ -42,10 +42,13 @@ The authentication provider is replaceable through a Python protocol, but only l
 ## Deployment and runtime hardening
 
 - The image runs as UID 10001 in a slim Python base. CI builds the image and scans it with Trivy for high/critical vulnerabilities; `pip-audit` and `npm audit` scan dependencies.
-- HTTPS ingress is enabled and insecure traffic is disabled. Storage public access is enabled at the network layer for initial deployment compatibility, while blobs are private and storage keys disabled. Configure private endpoints and network ACLs to meet stricter environments.
+- Responses include a strict Content Security Policy (`script-src 'self'`, `frame-ancestors 'none'`), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and, in production, HSTS. API responses are `Cache-Control: no-store`. The OpenAPI schema and API docs are disabled in production.
+- Log Analytics queries use Kusto verbatim string literals, and Resource Graph queries use JSON-encoded literals for resource IDs.
+- Release images are deployed by digest. The updater reads the digest from the release's `image.json` asset and refuses releases other than the approved version; release builds carry a GitHub build-provenance attestation. Base images, Python dependencies (with hashes), and GitHub Actions are pinned.
+- HTTPS ingress is enabled and insecure traffic is disabled. Set `allowedIngressIpRanges` to restrict dashboard access to known networks. Storage public access is enabled at the network layer for initial deployment compatibility, while blobs are private and storage keys disabled. Configure private endpoints and network ACLs to meet stricter environments.
 - Container Apps environment logs default to `none` to avoid unexpected ingestion. Use Azure Activity Logs, ACA Job execution logs, storage audit controls, and a separately costed, access-controlled logging destination as required by policy.
 - Rate limiting uses a hashed source IP key in Azure Table Storage and persists one rate-window record per IP. Establish an operational cleanup/retention policy for these records if the service receives broad public traffic.
-- Set `PUBLIC_ORIGIN` for a custom hostname or reverse-proxy topology. Confirm proxy header trust is restricted to the Container Apps ingress boundary.
+- Set `publicOrigin` (`PUBLIC_ORIGIN`) for a custom hostname or reverse-proxy topology. If another proxy with a public address sits in front of Container Apps ingress, the source IP is that proxy's address; restrict that proxy or adjust the client-IP resolution.
 
 ## Reporting issues
 

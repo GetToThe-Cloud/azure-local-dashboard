@@ -12,17 +12,28 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-main
   cancel-in-progress: false
 
+env:
+  IMAGE_REPOSITORY: ghcr.io/buzzict/azure-local-dashboard
+
 jobs:
-  publish:
+  image:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      should_publish: ${{ steps.release.outputs.should_publish }}
+      version: ${{ steps.release.outputs.version }}
+      image: ${{ steps.image.outputs.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Require main as release source
         if: github.ref != 'refs/heads/main'
         run: |
@@ -60,66 +71,103 @@ jobs:
           fi
           echo "version=$release_version" >> "$GITHUB_OUTPUT"
           echo "should_publish=true" >> "$GITHUB_OUTPUT"
-      - name: Validate release version and prepare release notes
+      - name: Validate release version
+        if: steps.release.outputs.should_publish == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: python .github/scripts/validate_release.py "$RELEASE_VERSION" "$RUNNER_TEMP/release-notes.md"
+      - name: Validate GHCR publish token
+        if: steps.release.outputs.should_publish == 'true'
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          if [[ -z "$GHCR_TOKEN" ]]; then
+            echo "Add a classic personal access token with write:packages scope as the GHCR_TOKEN Actions secret."
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: steps.release.outputs.should_publish == 'true'
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: steps.release.outputs.should_publish == 'true'
+        with:
+          registry: ghcr.io
+          username: buzzict
+          password: ${{ secrets.GHCR_TOKEN }}
+      - name: Reuse an already published version image
+        id: existing
         if: steps.release.outputs.should_publish == 'true'
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
-          python - <<'PY'
-          import json
-          import os
-          import re
-          import tomllib
-          from pathlib import Path
-
-          version = os.environ["RELEASE_VERSION"]
-          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-              raise SystemExit("Release tags must be the exact SemVer version from CHANGELOG.md (for example 0.6.2).")
-
-          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          headings = list(re.finditer(r"^## \[(\d+\.\d+\.\d+)\](?:\s+-\s+.*)?$", changelog, re.MULTILINE))
-          if not headings or headings[0].group(1) != version:
-              current = headings[0].group(1) if headings else "none"
-              raise SystemExit(f"Tag {version} must match the newest released CHANGELOG.md version ({current}).")
-
-          frontend_version = json.loads(Path("frontend/package.json").read_text(encoding="utf-8"))["version"]
-          backend_version = tomllib.loads(Path("backend/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-          if frontend_version != version or backend_version != version:
-              raise SystemExit(
-                  "Release version must also match frontend/package.json and backend/pyproject.toml."
-              )
-
-          start = headings[0].end()
-          next_heading = re.search(r"^## \[", changelog[start:], re.MULTILINE)
-          end = start + next_heading.start() if next_heading else len(changelog)
-          notes = changelog[start:end].strip()
-          if not notes:
-              raise SystemExit("The matching CHANGELOG.md release section must contain release notes.")
-
-          Path(os.environ["RUNNER_TEMP"], "release-notes.md").write_text(notes + "\n", encoding="utf-8")
-          PY
-      - name: Build ARM deployment template
-        if: steps.release.outputs.should_publish == 'true'
-        uses: azure/cli@v2
+          # A published version tag is never rebuilt, so the released digest stays immutable.
+          if manifest="$(docker buildx imagetools inspect "$IMAGE_REPOSITORY:$RELEASE_VERSION" --format '{{json .Manifest}}' 2>/dev/null)"; then
+            digest="$(printf '%s' "$manifest" | jq -r '.digest')"
+            echo "Image $RELEASE_VERSION already exists as $digest; it will not be rebuilt."
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and publish public-ready container image
+        id: build
+        if: steps.release.outputs.should_publish == 'true' && steps.existing.outputs.digest == ''
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
-          inlineScript: |
-            az bicep install
-            az bicep build --file infra/main.bicep --outfile azuredeploy.json
-      - uses: actions/setup-node@v4
-        if: steps.release.outputs.should_publish == 'true'
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_REPOSITORY }}:${{ steps.release.outputs.version }}
+            ${{ env.IMAGE_REPOSITORY }}:latest
+      - name: Attest container image build provenance
+        if: steps.build.outputs.digest != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          node-version: 22
-      - name: Pin deployment template to this release
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Select digest-pinned image
+        id: image
         if: steps.release.outputs.should_publish == 'true'
         env:
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest || steps.existing.outputs.digest }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "The published image digest is missing or invalid." >&2
+            exit 1
+          fi
+          echo "image=$IMAGE_REPOSITORY@$DIGEST" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: image
+    if: needs.image.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Prepare release notes
+        env:
+          RELEASE_VERSION: ${{ needs.image.outputs.version }}
+        run: python .github/scripts/validate_release.py "$RELEASE_VERSION" "$RUNNER_TEMP/release-notes.md"
+      - name: Build ARM deployment template
+        run: |
+          az bicep install
+          az bicep build --file infra/main.bicep --outfile azuredeploy.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Pin deployment template and image manifest to this release
+        env:
+          RELEASE_VERSION: ${{ needs.image.outputs.version }}
+          RELEASE_IMAGE: ${{ needs.image.outputs.image }}
         run: |
           node <<'NODE'
           const fs = require('node:fs');
           const version = process.env.RELEASE_VERSION;
+          const image = process.env.RELEASE_IMAGE;
+          if (!/^ghcr\.io\/buzzict\/azure-local-dashboard@sha256:[0-9a-f]{64}$/.test(image)) {
+            throw new Error(`Release image ${image} is not digest-pinned.`);
+          }
           const template = JSON.parse(fs.readFileSync('azuredeploy.json', 'utf8'));
           const defaults = {
-            applicationImage: `ghcr.io/buzzict/azure-local-dashboard:${version}`,
+            applicationImage: image,
             appVersion: version,
             gitSha: process.env.GITHUB_SHA,
             buildTimestamp: new Date().toISOString(),
@@ -132,53 +180,26 @@ jobs:
           }
           fs.writeFileSync('azuredeploy-pinned.json', `${JSON.stringify(template, null, 2)}\n`);
           fs.renameSync('azuredeploy-pinned.json', 'azuredeploy.json');
+          fs.writeFileSync('image.json', `${JSON.stringify({ version, image }, null, 2)}\n`);
           NODE
-      - name: Validate GHCR publish token
-        if: steps.release.outputs.should_publish == 'true'
-        env:
-          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
-        run: |
-          if [[ -z "$GHCR_TOKEN" ]]; then
-            echo "Add a classic personal access token with write:packages scope as the GHCR_TOKEN Actions secret."
-            exit 1
-          fi
-      - uses: docker/setup-buildx-action@v3
-        if: steps.release.outputs.should_publish == 'true'
-      - uses: docker/login-action@v3
-        if: steps.release.outputs.should_publish == 'true'
-        with:
-          registry: ghcr.io
-          username: buzzict
-          password: ${{ secrets.GHCR_TOKEN }}
-      - name: Build and publish public-ready container image
-        if: steps.release.outputs.should_publish == 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: |
-            ghcr.io/buzzict/azure-local-dashboard:${{ steps.release.outputs.version }}
-            ghcr.io/buzzict/azure-local-dashboard:latest
       - name: Publish GitHub release
-        if: steps.release.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_VERSION: ${{ needs.image.outputs.version }}
         run: |
           if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_VERSION" azuredeploy.json --clobber
+            gh release upload "$RELEASE_VERSION" azuredeploy.json image.json --clobber
           else
             gh release create "$RELEASE_VERSION" \
               --title "Release $RELEASE_VERSION" \
               --target "$GITHUB_SHA" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
-              azuredeploy.json
+              azuredeploy.json image.json
           fi
       - name: Update the CORS-enabled template on main
-        if: steps.release.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_VERSION: ${{ needs.image.outputs.version }}
         run: |
           node <<'NODE'
           const fs = require('node:fs');

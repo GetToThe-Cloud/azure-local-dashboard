@@ -19,7 +19,7 @@ def bootstrap_admin(client: TestClient) -> None:
             "email": "admin@example.test",
             "display_name": "Platform Admin",
             "password": "Correct Horse Battery 42!",
-            "bootstrap_token": "test-bootstrap-token",
+            "bootstrap_token": "test-bootstrap-token-with-32-characters",
         },
     )
     assert response.status_code == 200

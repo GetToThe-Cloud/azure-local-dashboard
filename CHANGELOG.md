@@ -4,6 +4,19 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
+### Security
+
+- Resolve the client IP from the Container Apps ingress entry in `X-Forwarded-For`, so forged headers cannot bypass login rate limiting or falsify audit records.
+- Rate-limit bootstrap and password-reset requests, and require bootstrap tokens of at least 32 characters.
+- Deploy release images by digest: the release publishes `image.json` with the image digest and a build-provenance attestation, never rebuilds an existing version, and the updater installs only the approved version.
+- Add Content Security Policy, HSTS, and related security headers; disable API caching and the production OpenAPI schema.
+- Prevent removal of the last enabled Platform Admin.
+- Use Kusto verbatim string literals in Log Analytics queries.
+- Pin base images, Python dependencies (hashed lockfile), and GitHub Actions; run the release build without repository write access; add Dependabot.
+- Add optional `allowedIngressIpRanges`, `monitoringResourceGroupIds`, and `publicOrigin` deployment parameters.
+
 ## [0.6.9] - 2026-12-14
 
 ### Added

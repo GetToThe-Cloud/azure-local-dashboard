@@ -7,6 +7,8 @@ from typing import Any
 
 from azure.monitor.query import LogsQueryStatus
 
+from app.kql import kql_string_list
+
 INSIGHTS_EVENT_IDS = (3000, 3002, 3003, 3004)
 INSIGHTS_FRESHNESS = timedelta(minutes=90)
 RESOURCE_ID_BATCH_SIZE = 100
@@ -40,9 +42,7 @@ def query_insights_events(
     records: list[dict[str, Any]] = []
     for offset in range(0, len(cluster_ids), RESOURCE_ID_BATCH_SIZE):
         resource_ids = cluster_ids[offset : offset + RESOURCE_ID_BATCH_SIZE]
-        resource_literals = ", ".join(
-            "'" + cluster_id.replace("'", "''") + "'" for cluster_id in resource_ids
-        )
+        resource_literals = kql_string_list(resource_ids)
         query = f"""
         Event
         | where TimeGenerated >= ago(2h)

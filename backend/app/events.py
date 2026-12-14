@@ -7,6 +7,8 @@ from typing import Any
 
 from azure.monitor.query import LogsQueryStatus
 
+from app.kql import kql_string_list
+
 EVENT_LOGS = (
     "Microsoft-Windows-Health/Operational",
     "Microsoft-Windows-SDDC-Management/Operational",
@@ -28,9 +30,7 @@ def query_daily_health_events(
     records: list[dict[str, Any]] = []
     for offset in range(0, len(cluster_ids), RESOURCE_ID_BATCH_SIZE):
         resource_ids = cluster_ids[offset : offset + RESOURCE_ID_BATCH_SIZE]
-        resource_literals = ", ".join(
-            "'" + resource_id.replace("'", "''") + "'" for resource_id in resource_ids
-        )
+        resource_literals = kql_string_list(resource_ids)
         query = f"""
         Event
         | where TimeGenerated between (
@@ -79,9 +79,7 @@ def query_health_events(
     records: list[dict[str, Any]] = []
     for offset in range(0, len(cluster_ids), RESOURCE_ID_BATCH_SIZE):
         resource_ids = cluster_ids[offset : offset + RESOURCE_ID_BATCH_SIZE]
-        resource_literals = ", ".join(
-            "'" + resource_id.replace("'", "''") + "'" for resource_id in resource_ids
-        )
+        resource_literals = kql_string_list(resource_ids)
         level_literals = ", ".join("'" + level + "'" for level in selected_levels)
         query = f"""
         Event
@@ -215,7 +213,7 @@ def normalize_event(
 
 
 def _event_log_literals() -> str:
-    return ", ".join("'" + name.replace("'", "''") + "'" for name in EVENT_LOGS)
+    return kql_string_list(EVENT_LOGS)
 
 
 def _kusto_datetime(value: datetime) -> str:

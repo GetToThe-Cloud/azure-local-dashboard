@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import logging
 import secrets
 import time
@@ -66,6 +67,21 @@ logger = logging.getLogger(__name__)
 ROLES = {"Platform Admin", "Operations Admin", "Operator", "Viewer"}
 STORAGE_HISTORY_METRICS = ("Volume Size Total", "Volume Size Available")
 MAX_LOGIN_ATTEMPTS_PER_MINUTE = 10
+MIN_BOOTSTRAP_TOKEN_LENGTH = 32
+CONTENT_SECURITY_POLICY = "; ".join(
+    (
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data:",
+        "font-src 'self' data:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+    )
+)
 MAX_FAILED_PASSWORDS = 5
 LOCKOUT_DURATION = timedelta(minutes=15)
 
@@ -153,6 +169,7 @@ def create_app(
         version=config.app_version,
         docs_url="/api/docs" if not config.production else None,
         redoc_url=None,
+        openapi_url="/openapi.json" if not config.production else None,
     )
     app.state.settings = config
     app.state.repository = state_repository
@@ -224,11 +241,25 @@ def create_app(
         return enriched
 
     @app.middleware("http")
-    async def add_correlation_id(request: Request, call_next: Any) -> Response:
+    async def add_response_headers(request: Request, call_next: Any) -> Response:
         correlation_id = uuid.uuid4().hex
         request.state.correlation_id = correlation_id
         response = await call_next(request)
         response.headers["X-Correlation-ID"] = correlation_id
+        response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), geolocation=(), microphone=(), payment=()"
+        )
+        if config.production:
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.get("/api/healthz")
@@ -300,7 +331,19 @@ def create_app(
                 status_code=503,
                 detail="Administrator bootstrap is not configured",
             )
-        if not hmac.compare_digest(body.bootstrap_token, config.bootstrap_admin_token):
+        if len(config.bootstrap_admin_token) < MIN_BOOTSTRAP_TOKEN_LENGTH:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "The configured bootstrap token is too short. Redeploy with a token of "
+                    f"at least {MIN_BOOTSTRAP_TOKEN_LENGTH} characters."
+                ),
+            )
+        enforce_rate_limit(state_repository, "bootstrap-ip", client_ip(request, config))
+        if not hmac.compare_digest(
+            body.bootstrap_token.encode(),
+            config.bootstrap_admin_token.encode(),
+        ):
             raise HTTPException(status_code=401, detail="Invalid bootstrap token")
         if state_repository.get("bootstrap") is not None:
             raise HTTPException(status_code=409, detail="Administrator is already configured")
@@ -336,16 +379,7 @@ def create_app(
         validate_csrf(request, csrf_header, config)
         normalized_email = normalize_email(body.email)
         email_hash = user_key(normalized_email)
-        source_ip = request.client.host if request.client else "unknown"
-        if not consume_login_limit(
-            state_repository,
-            digest(f"login-ip:{source_ip}"),
-        ):
-            raise HTTPException(
-                status_code=429,
-                detail="Too many sign-in attempts. Try again in one minute.",
-                headers={"Retry-After": "60"},
-            )
+        enforce_rate_limit(state_repository, "login-ip", client_ip(request, config))
 
         record = state_repository.get(f"user:{email_hash}")
         user = record[0] if record else None
@@ -435,6 +469,7 @@ def create_app(
     ) -> dict[str, bool]:
         check_request_origin(request, config)
         validate_csrf(request, csrf_header, config)
+        enforce_rate_limit(state_repository, "reset-ip", client_ip(request, config))
         reset_key = f"reset:{digest(body.token)}"
         reset_record = state_repository.get(reset_key)
         if not reset_record:
@@ -1182,6 +1217,17 @@ def create_app(
             current, version = stored
             updated = {**current, **changes}
             updated["cluster_permissions"] = sorted(set(updated.get("cluster_permissions", [])))
+            if is_active_platform_admin(current) and not is_active_platform_admin(updated):
+                other_admins = [
+                    user
+                    for user in state_repository.list_users()
+                    if user.get("id") != current.get("id") and is_active_platform_admin(user)
+                ]
+                if not other_admins:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="At least one enabled Platform Admin must remain",
+                    )
             if state_repository.compare_and_swap(key, updated, version):
                 append_audit(
                     state_repository,
@@ -1572,6 +1618,48 @@ def check_request_origin(request: Request, config: Settings) -> None:
         raise HTTPException(status_code=403, detail="Cross-origin request rejected")
 
 
+def client_ip(request: Request, config: Settings) -> str:
+    """Resolve the client address without trusting client-supplied forwarding entries.
+
+    Azure Container Apps ingress appends the connecting address to X-Forwarded-For, so
+    entries to its left are client-controlled. Private proxy hops are skipped from the right.
+    """
+    peer = request.client.host if request.client else "unknown"
+    if not config.production:
+        return peer
+    entries = [
+        entry.strip()
+        for header in request.headers.getlist("x-forwarded-for")
+        for entry in header.split(",")
+        if entry.strip()
+    ]
+    rightmost: str | None = None
+    for entry in reversed(entries):
+        try:
+            address = ipaddress.ip_address(entry)
+        except ValueError:
+            break
+        rightmost = rightmost or str(address)
+        if address.is_global:
+            return str(address)
+        if not (address.is_private or address.is_loopback or address.is_link_local):
+            break
+    return rightmost or peer
+
+
+def enforce_rate_limit(repository: StateRepository, scope: str, source_ip: str) -> None:
+    if not consume_login_limit(repository, digest(f"{scope}:{source_ip}")):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many attempts. Try again in one minute.",
+            headers={"Retry-After": "60"},
+        )
+
+
+def is_active_platform_admin(user: dict[str, Any]) -> bool:
+    return user.get("role") == "Platform Admin" and bool(user.get("enabled", False))
+
+
 def consume_login_limit(repository: StateRepository, email_hash: str) -> bool:
     key = f"login-rate:{email_hash}"
     now = int(time.time())
@@ -1624,7 +1712,7 @@ def append_audit(
             "action": action,
             "actor_id": actor_id or subject_id,
             "subject_id": subject_id,
-            "source_ip": request.client.host if request.client else "unknown",
+            "source_ip": client_ip(request, config),
         }
     )
 

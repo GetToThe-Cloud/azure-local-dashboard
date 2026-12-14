@@ -23,7 +23,7 @@ def bootstrap_admin(client: TestClient) -> dict[str, Any]:
             "email": "admin@example.test",
             "display_name": "Platform Admin",
             "password": "Correct Horse Battery 42!",
-            "bootstrap_token": "test-bootstrap-token",
+            "bootstrap_token": "test-bootstrap-token-with-32-characters",
         },
     )
     assert response.status_code == 200
@@ -51,7 +51,7 @@ def test_bootstrap_is_one_time_and_uses_secure_session(client: TestClient) -> No
             "email": "other@example.test",
             "display_name": "Other Admin",
             "password": "Correct Horse Battery 43!",
-            "bootstrap_token": "test-bootstrap-token",
+            "bootstrap_token": "test-bootstrap-token-with-32-characters",
         },
     )
     assert response.status_code == 409
@@ -534,3 +534,172 @@ def test_non_admin_cannot_read_user_directory(client: TestClient) -> None:
     )
     assert response.status_code == 401
     assert client.get("/api/admin/users").status_code == 401
+
+
+def test_responses_include_security_headers_and_api_responses_are_not_cached(
+    client: TestClient,
+) -> None:
+    response = client.get("/api/auth/status")
+
+    policy = response.headers["content-security-policy"]
+    assert "default-src 'self'" in policy
+    assert "frame-ancestors 'none'" in policy
+    assert "script-src 'self'" in policy and "unsafe-eval" not in policy
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert response.headers["cache-control"] == "no-store"
+    assert "strict-transport-security" not in response.headers
+
+
+def test_production_hides_openapi_schema_and_enables_hsts(client: TestClient) -> None:
+    settings = replace(
+        client.app.state.settings,
+        app_env="production",
+        table_endpoint="https://example.table.core.windows.net/",
+        blob_endpoint="https://example.blob.core.windows.net/",
+    )
+    app = create_app(
+        settings,
+        client.app.state.repository,
+        client.app.state.monitoring_store,
+    )
+    with TestClient(app, base_url="https://testserver") as production_client:
+        assert client.get("/openapi.json").status_code == 200
+        assert production_client.get("/openapi.json").status_code == 404
+        response = production_client.get("/api/healthz")
+        assert response.headers["strict-transport-security"].startswith("max-age=31536000")
+
+
+def _request_with_forwarded_for(peer: str, *forwarded_for: str) -> Any:
+    from starlette.requests import Request
+
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "headers": [(b"x-forwarded-for", value.encode()) for value in forwarded_for],
+            "client": (peer, 443),
+        }
+    )
+
+
+def test_client_ip_ignores_client_supplied_forwarded_entries(client: TestClient) -> None:
+    from app.main import client_ip
+
+    production = replace(client.app.state.settings, app_env="production")
+    development = client.app.state.settings
+
+    spoofed = _request_with_forwarded_for("100.64.0.1", "1.1.1.1, 20.50.60.70")
+    assert client_ip(spoofed, production) == "20.50.60.70"
+    assert client_ip(spoofed, development) == "100.64.0.1"
+
+    behind_internal_hop = _request_with_forwarded_for(
+        "10.0.0.2", "1.1.1.1, 20.50.60.70, 10.0.0.5"
+    )
+    assert client_ip(behind_internal_hop, production) == "20.50.60.70"
+
+    garbage = _request_with_forwarded_for("10.0.0.2", "20.50.60.70, not-an-ip")
+    assert client_ip(garbage, production) == "10.0.0.2"
+    assert client_ip(_request_with_forwarded_for("10.0.0.2"), production) == "10.0.0.2"
+
+
+def test_login_rate_limit_cannot_be_bypassed_with_forwarded_headers(client: TestClient) -> None:
+    settings = replace(
+        client.app.state.settings,
+        app_env="production",
+        table_endpoint="https://example.table.core.windows.net/",
+        blob_endpoint="https://example.blob.core.windows.net/",
+    )
+    app = create_app(settings, client.app.state.repository, client.app.state.monitoring_store)
+    with TestClient(app, base_url="https://testserver") as production_client:
+        token = csrf(production_client)
+        statuses = [
+            production_client.post(
+                "/api/auth/login",
+                headers={
+                    "X-CSRF-Token": token,
+                    "X-Forwarded-For": f"1.1.1.{attempt}, 20.50.60.70",
+                },
+                json={"email": "nobody@example.test", "password": "wrong-password"},
+            ).status_code
+            for attempt in range(11)
+        ]
+
+    assert statuses[:10] == [401] * 10
+    assert statuses[10] == 429
+
+
+def test_bootstrap_is_rate_limited(client: TestClient) -> None:
+    token = csrf(client)
+    statuses = [
+        client.post(
+            "/api/auth/bootstrap",
+            headers={"X-CSRF-Token": token},
+            json={
+                "email": "admin@example.test",
+                "display_name": "Platform Admin",
+                "password": "Correct Horse Battery 42!",
+                "bootstrap_token": "wrong-token-é",
+            },
+        ).status_code
+        for _attempt in range(11)
+    ]
+
+    assert statuses[:10] == [401] * 10
+    assert statuses[10] == 429
+
+
+def test_bootstrap_rejects_a_configured_token_shorter_than_32_characters(
+    client: TestClient,
+) -> None:
+    settings = replace(client.app.state.settings, bootstrap_admin_token="short-token")
+    app = create_app(settings, client.app.state.repository, client.app.state.monitoring_store)
+    with TestClient(app) as short_token_client:
+        token = csrf(short_token_client)
+        response = short_token_client.post(
+            "/api/auth/bootstrap",
+            headers={"X-CSRF-Token": token},
+            json={
+                "email": "admin@example.test",
+                "display_name": "Platform Admin",
+                "password": "Correct Horse Battery 42!",
+                "bootstrap_token": "short-token",
+            },
+        )
+
+    assert response.status_code == 503
+    assert "at least 32 characters" in response.json()["detail"]
+
+
+def test_last_enabled_platform_admin_cannot_be_demoted_or_disabled(client: TestClient) -> None:
+    admin = bootstrap_admin(client)
+    token = client.cookies["ops_csrf"]
+
+    for change in ({"role": "Viewer"}, {"enabled": False}):
+        response = client.patch(
+            f"/api/admin/users/{admin['id']}",
+            headers={"X-CSRF-Token": token},
+            json=change,
+        )
+        assert response.status_code == 409
+
+    second = client.post(
+        "/api/admin/users",
+        headers={"X-CSRF-Token": token},
+        json={
+            "email": "second-admin@example.test",
+            "display_name": "Second Admin",
+            "password": "Correct Horse Battery 43!",
+            "role": "Platform Admin",
+        },
+    )
+    assert second.status_code == 201
+    response = client.patch(
+        f"/api/admin/users/{admin['id']}",
+        headers={"X-CSRF-Token": token},
+        json={"role": "Operations Admin"},
+    )
+    assert response.status_code == 200
+    assert response.json()["role"] == "Operations Admin"

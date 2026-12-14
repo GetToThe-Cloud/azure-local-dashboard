@@ -22,7 +22,12 @@ UPDATE_EXECUTION_KEY = "application:update-execution"
 RELEASE_CHECK_INTERVAL = timedelta(hours=1)
 UPDATE_START_TIMEOUT = timedelta(hours=1)
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{RELEASE_REPOSITORY}/releases/latest"
+RELEASE_IMAGE_REPOSITORY = "ghcr.io/buzzict/azure-local-dashboard"
+RELEASE_IMAGE_ASSET = "image.json"
 _STABLE_VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_PINNED_RELEASE_IMAGE = re.compile(
+    "^" + re.escape(RELEASE_IMAGE_REPOSITORY) + r"@sha256:[0-9a-f]{64}$"
+)
 
 
 class ReleaseCheckError(RuntimeError):
@@ -40,6 +45,40 @@ def version_tuple(version: str) -> tuple[int, int, int]:
 
 def fetch_latest_release() -> dict[str, str]:
     return _fetch_release(GITHUB_RELEASES_API)
+
+
+def fetch_release_image(version: str) -> str:
+    """Return the digest-pinned image published as an asset of the given GitHub release."""
+    version_tuple(version)
+    url = (
+        f"https://github.com/{RELEASE_REPOSITORY}/releases/download/"
+        f"{version}/{RELEASE_IMAGE_ASSET}"
+    )
+    request = Request(url, headers={"User-Agent": "azure-local-operations-monitor"})
+    try:
+        with urlopen(request, timeout=10) as response:
+            payload = response.read(65_537)
+    except HTTPError as error:
+        logger.warning("GitHub release image manifest returned HTTP %d", error.code)
+        raise ReleaseCheckError("ReleaseImageManifestUnavailable") from error
+    except (TimeoutError, URLError, OSError) as error:
+        raise ReleaseCheckError("ReleaseImageManifestUnavailable") from error
+    if len(payload) > 65_536:
+        raise ReleaseCheckError("InvalidReleaseImageManifest")
+    try:
+        manifest = json.loads(payload)
+    except (JSONDecodeError, UnicodeDecodeError) as error:
+        raise ReleaseCheckError("InvalidReleaseImageManifest") from error
+    return validate_release_image_manifest(manifest, version)
+
+
+def validate_release_image_manifest(manifest: Any, version: str) -> str:
+    if not isinstance(manifest, dict) or manifest.get("version") != version:
+        raise ReleaseCheckError("InvalidReleaseImageManifest")
+    image = manifest.get("image")
+    if not isinstance(image, str) or _PINNED_RELEASE_IMAGE.fullmatch(image) is None:
+        raise ReleaseCheckError("InvalidReleaseImageManifest")
+    return image
 
 
 def _fetch_release(url: str) -> dict[str, str]:

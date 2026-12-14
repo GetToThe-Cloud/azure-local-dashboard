@@ -16,12 +16,21 @@ param environmentName string = '${appName}-env'
 param applicationImage string = ''
 
 @description('Image version and commit metadata.')
-param appVersion string = '0.6.9'
+param appVersion string = '0.7.0'
 param gitSha string = 'unknown'
 param buildTimestamp string = 'unknown'
 
 @description('Subscription IDs where the collector discovers Azure Local resources.')
 param monitoringSubscriptionIds array = []
+
+@description('Optional resource group IDs that receive the Reader assignment instead of the monitored subscriptions. Include every group with Azure Local clusters, Arc machines, VM instances, custom locations, and Resource Bridges. Leave empty for subscription-level Reader.')
+param monitoringResourceGroupIds array = []
+
+@description('Optional IPv4 CIDR ranges allowed to reach the dashboard. Leave empty to allow all addresses.')
+param allowedIngressIpRanges array = []
+
+@description('Optional public dashboard origin such as https://ops.example.com. Leave empty to derive it from the request host.')
+param publicOrigin string = ''
 
 @description('Optional Log Analytics workspaces used by Azure Local Insights, with workspace_id and resource_id properties.')
 param logAnalyticsWorkspaces array = []
@@ -44,7 +53,7 @@ param updateCollectionIntervalHours int = 6
 @maxValue(3650)
 param retentionDays int = 365
 
-@description('One-time administrator bootstrap secret. Remove after the first administrator is created.')
+@description('One-time administrator bootstrap secret of at least 32 characters. Remove after the first administrator is created.')
 @secure()
 param bootstrapAdminToken string = ''
 
@@ -122,6 +131,11 @@ var appEnv = concat(baseEnv, [
   {
     name: 'CONTAINER_APPS_UPDATE_JOB_RESOURCE_ID'
     value: empty(applicationImage) ? '' : resourceId('Microsoft.App/jobs', updateJobName)
+  }
+], empty(publicOrigin) ? [] : [
+  {
+    name: 'PUBLIC_ORIGIN'
+    value: publicOrigin
   }
 ], empty(bootstrapAdminToken) ? [] : [
   {
@@ -333,9 +347,19 @@ module acrPullRole './modules/acr-pull-role.bicep' = if (!empty(registryName)) {
 }
 
 module readerRoles './modules/reader-role.bicep' = [
-  for subscriptionId in monitoringSubscriptionIds: {
+  for subscriptionId in (empty(monitoringResourceGroupIds) ? monitoringSubscriptionIds : []): {
     name: 'reader-${uniqueString(subscriptionId, appName)}'
     scope: subscription(subscriptionId)
+    params: {
+      principalId: appIdentity.properties.principalId
+    }
+  }
+]
+
+module resourceGroupReaderRoles './modules/resource-group-reader-role.bicep' = [
+  for resourceGroupId in monitoringResourceGroupIds: {
+    name: 'rg-reader-${uniqueString(resourceGroupId, appName)}'
+    scope: resourceGroup(split(resourceGroupId, '/')[2], split(resourceGroupId, '/')[4])
     params: {
       principalId: appIdentity.properties.principalId
     }
@@ -408,6 +432,13 @@ resource dashboard 'Microsoft.App/containerApps@2024-03-01' = if (!empty(applica
         targetPort: 8080
         transport: 'auto'
         allowInsecure: false
+        ipSecurityRestrictions: [
+          for (ipRange, index) in allowedIngressIpRanges: {
+            name: 'allow-${index}'
+            ipAddressRange: ipRange
+            action: 'Allow'
+          }
+        ]
       }
       registries: empty(registryName) ? [] : [
         {
@@ -455,6 +486,7 @@ resource dashboard 'Microsoft.App/containerApps@2024-03-01' = if (!empty(applica
     tableDataRole
     acrPullRole
     readerRoles
+    resourceGroupReaderRoles
     logAnalyticsRoles
   ]
   tags: {
@@ -513,6 +545,7 @@ resource collectorJob 'Microsoft.App/jobs@2024-03-01' = if (!empty(applicationIm
     tableDataRole
     acrPullRole
     readerRoles
+    resourceGroupReaderRoles
     logAnalyticsRoles
   ]
   tags: {

@@ -19,6 +19,7 @@ from app.release_updates import (
     UPDATE_EXECUTION_KEY,
     ReleaseCheckError,
     fetch_latest_release,
+    fetch_release_image,
     update_execution_if_request,
     version_tuple,
 )
@@ -30,7 +31,6 @@ logger = logging.getLogger("azure_local_updater")
 ARM_API_VERSION = "2024-03-01"
 ARM_BASE_URL = "https://management.azure.com"
 ARM_TOKEN_SCOPE = "https://management.azure.com/.default"
-IMAGE_REPOSITORY = "ghcr.io/buzzict/azure-local-dashboard"
 POLL_INTERVAL_SECONDS = 5
 POLL_TIMEOUT_SECONDS = 600
 
@@ -262,12 +262,14 @@ def apply_release_update(
     targets: list[UpdateTarget],
     arm_client: ArmClient,
     latest_release_fetcher: Callable[[], dict[str, str]] | None = None,
+    release_image_resolver: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     started_at = isoformat(datetime.now(UTC))
     stored = repository.get(UPDATE_EXECUTION_KEY)
     if stored is None or not isinstance(stored[0].get("request_id"), str):
         raise UpdateDeploymentError("UpdateRequestNotFound")
     request_id = stored[0]["request_id"]
+    approved_version = stored[0].get("target_version")
     execution = update_execution_if_request(
         repository,
         request_id,
@@ -301,10 +303,12 @@ def apply_release_update(
             if completed is None:
                 raise UpdateDeploymentError("UpdateRequestChanged")
             return completed
+        if approved_version != version:
+            raise UpdateDeploymentError("ReleaseChangedSinceApproval")
         if not targets:
             raise UpdateDeploymentError("NoUpdateTargetsConfigured")
 
-        image = f"{IMAGE_REPOSITORY}:{version}"
+        image = (release_image_resolver or fetch_release_image)(version)
         snapshots: list[tuple[UpdateTarget, dict[str, Any]]] = []
         updated_targets: list[tuple[UpdateTarget, dict[str, Any]]] = []
         for target in targets:
