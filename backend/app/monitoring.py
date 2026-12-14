@@ -20,6 +20,17 @@ AVERAGE_METRICS = {
     "percentage cpu guest",
     "percentage cpu host",
     "vm percentage cpu",
+    "memory total",
+    "memory available",
+    "memory used",
+    "used memory bytes",
+    "vm memory assigned",
+    "vm memory available",
+    "vm memory used",
+    "vm memory maximum",
+    "vm memory minimum",
+    "vm memory startup",
+    "vm memory total",
     "physicaldisk capacity size total",
     "physicaldisk capacity size used",
     "volume size total",
@@ -632,6 +643,19 @@ def documented_metric_names(definitions: list[Any]) -> list[tuple[str, str]]:
         )
         if display_name.casefold() in AVERAGE_METRICS and "Average" in aggregations:
             primary = "Average"
+        elif (
+            display_name.casefold() in AVERAGE_METRICS
+            and "memory" in display_name.casefold()
+            and primary in {"Total", "Count"}
+        ):
+            primary = next(
+                (item for item in ("Maximum", "Minimum") if item in aggregations), ""
+            )
+            if not primary:
+                logger.warning(
+                    "Ignoring memory capacity metric without gauge aggregation: %s", rest_name
+                )
+                continue
         aggregation = (
             primary
             if primary in aggregations

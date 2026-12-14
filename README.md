@@ -2,7 +2,7 @@
 
 A low-cost, read-only operations dashboard for Azure Local clusters. The repository contains a React/TypeScript dashboard, FastAPI service, Azure Resource Graph and Azure Monitor Metrics collector, Azure Table/Blob persistence, Container Apps infrastructure, and GitHub Actions workflows.
 
-> **Implementation status:** this is the 0.6.8 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
+> **Implementation status:** this is the 0.6.9 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
 
 ## What works today
 
@@ -25,6 +25,8 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - Overview health severity uses current Insights critical/warning counts; the daily chart separately counts Log Analytics events in UTC and does not represent historical active health. Counts across workspaces can overlap if the same events are ingested into multiple workspaces.
 - **Errors & warnings** and each cluster's **Events** tab also show Azure Monitor alert instances independently of Log Analytics. Select the same time range and condition as in the Azure portal to compare results. The default condition is **Fired**, with all severities included.
 - English-language, dark-default responsive dashboard with a persistent light/dark switch, URL-backed filters and time range, search, six API-backed KPIs, cluster tiles, freshness indicators, and accessible loading/empty/error states.
+- A notification bell lists current Insights critical/warning counts and available cluster updates for the accessible clusters in the current view. Its badge counts notification entries, not unread messages; links open the cluster's Events or Updates tab.
+- CPU charts never substitute a memory metric when CPU history is missing. Metric charts show the selected metric and Azure unit. Memory-capacity collection prefers averages; historical summed capacity samples are excluded rather than interpreted as assigned bytes.
 - Cluster detail pages with URL-backed tabs, supported Azure Monitor metric history, Azure Local VM inventory, and optional node, volume, and aggregate VM-state snapshots from Insights.
 - Cluster memory and selectable metric-history charts, expandable per-node memory trends, and VM detail pages with reported CPU, memory, image, OS, and VM metric history.
 - Platform Admin user/audit views and Operations Admin collector/monitoring-settings views; documentation navigation renders repository Markdown.

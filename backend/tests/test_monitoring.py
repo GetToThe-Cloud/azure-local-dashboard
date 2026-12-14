@@ -108,6 +108,30 @@ def test_new_documented_metric_families_are_selected_without_unknown_metrics() -
     ]
 
 
+def test_memory_capacity_uses_gauge_aggregations_instead_of_sum() -> None:
+    definitions = [
+        SimpleNamespace(
+            name=SimpleNamespace(value="VM Memory Assigned"),
+            primary_aggregation_type="Total",
+            supported_aggregation_types=["Total", "Average", "Maximum"],
+        ),
+        SimpleNamespace(
+            name=SimpleNamespace(value="VM Memory Startup"),
+            primary_aggregation_type="Total",
+            supported_aggregation_types=["Total", "Maximum"],
+        ),
+        SimpleNamespace(
+            name=SimpleNamespace(value="VM Memory Total"),
+            primary_aggregation_type="Total",
+            supported_aggregation_types=["Total"],
+        ),
+    ]
+    assert documented_metric_names(definitions) == [
+        ("VM Memory Assigned", "Average"),
+        ("VM Memory Startup", "Maximum"),
+    ]
+
+
 def test_metric_rows_preserve_aggregation_dimensions_and_timestamp() -> None:
     timestamp = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
     metric = SimpleNamespace(

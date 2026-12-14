@@ -4,6 +4,17 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.6.9] - 2026-12-14
+
+### Added
+
+- Add a notification bell for cluster health errors, warnings, and available cluster updates.
+
+### Fixed
+
+- Do not fall back to memory metrics in CPU charts; display the selected metric and unit explicitly.
+- Collect memory capacity with gauge aggregations and exclude historical summed memory samples.
+
 ## [0.6.8] - 2026-12-14
 
 ### Added

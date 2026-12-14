@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { buildMetricHistory } from './metricHistory'
+import { buildMetricHistory, preferredMetricName } from './metricHistory'
 import {
   ApplicationUpdatePanel,
   ChartPlaceholder,
@@ -16,6 +16,8 @@ import {
   KpiCard,
   LoadingKpis,
   MonitoringSettingsForm,
+  MetricHistoryChart,
+  NotificationBell,
   StatusPill,
   StorageMeter,
   Timeline,
@@ -26,6 +28,79 @@ import {
 } from './App'
 
 describe('dashboard components', () => {
+  it('does not substitute memory when CPU history is missing', () => {
+    const vm = { id: '/machines/vm-01', name: 'vm-01', resource_group: null, location: null, provisioning_state: null }
+    const history = [{
+      timestamp: '2026-12-10T12:00:00Z', cluster_id: 'a', metric_name: 'VM Memory Assigned',
+      unit: 'Bytes', aggregation: 'Average', value: 8 * 1024 ** 3,
+      dimensions_json: '{"Instance":"vm-01"}',
+    }]
+    expect(preferredMetricName(['Memory Used'], 'cpu')).toBe('')
+    expect(preferredMetricName(['Percentage CPU', 'VM Memory Assigned'], 'vm-cpu')).toBe('')
+    const props = {
+      history, title: 'CPU history', description: 'CPU', loading: false, error: undefined,
+      onRetry: vi.fn(), preference: 'vm-cpu' as const, virtualMachine: vm,
+    }
+    const { rerender } = render(<MetricHistoryChart {...props} />)
+    expect(screen.getByText(/No historical CPU data/)).toBeInTheDocument()
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    rerender(<MetricHistoryChart {...props} history={[...history, {
+      ...history[0], metric_name: 'VM Percentage CPU', unit: 'Percent', value: 25,
+    }]} />)
+    expect(screen.getByRole('img', { name: 'VM Percentage CPU history (Percent)' })).toBeInTheDocument()
+  })
+
+  it('excludes summed memory capacity samples without rescaling valid byte values', () => {
+    const point = {
+      timestamp: '2026-12-10T12:00:00Z', metric_name: 'VM Memory Assigned', unit: 'Bytes',
+      aggregation: 'Average', value: 8 * 1024 ** 3, dimensions_json: '{"Instance":"vm-01"}',
+    }
+    const chart = buildMetricHistory([
+      point, { ...point, aggregation: 'Total', value: point.value * 5 },
+      { ...point, aggregation: 'Count', value: 5 },
+    ], 'VM Memory Assigned')
+    expect(chart.series).toHaveLength(1)
+    expect(chart.data[0]?.series_0).toBe(8_589_934_592)
+    expect(chart.series[0].unit).toBe('Bytes')
+  })
+
+  it('shows health and update notifications with cluster links and supports dismissal', () => {
+    const cluster = {
+      id: '/clusters/a', name: 'Cluster A', subscription_id: null, resource_group: null,
+      location: null, health_status: 'critical', node_count: null, vm_count: null,
+      total_storage_bytes: null, used_storage_bytes: null, active_errors: 2, active_warnings: 1,
+      current_version: null, update_status: 'available', last_successful_update_at: null,
+      last_collected_at: null, latest_metrics: {},
+    }
+    const navigate = vi.fn()
+    const retry = vi.fn()
+    const props = { clusters: [cluster], loading: false, onRetry: retry, onOpenRoute: navigate }
+    const { rerender } = render(<NotificationBell {...props} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Notifications: 3 items' }))
+    expect(screen.getByText('2 critical health error(s)')).toBeInTheDocument()
+    expect(screen.getByText('1 health warning(s)')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Cluster update available/ }))
+    expect(navigate).toHaveBeenCalledWith('/clusters/%2Fclusters%2Fa?tab=updates')
+    expect(screen.queryByRole('region', { name: 'Notifications' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Notifications: 3 items' }))
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Notifications: 3 items' }), { key: 'Escape' })
+    expect(screen.getByRole('button', { name: 'Notifications: 3 items' })).toHaveAttribute('aria-expanded', 'false')
+    rerender(<NotificationBell {...props} clusters={[{ ...cluster, active_errors: null, active_warnings: null, update_status: 'unknown' }]} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Notifications: 0 items' }))
+    expect(screen.getByRole('status')).toHaveTextContent('incomplete')
+    expect(screen.queryByText('No current errors, warnings or cluster updates.')).not.toBeInTheDocument()
+    rerender(<NotificationBell {...props} error={new Error('Dashboard unavailable')} />)
+    expect(screen.getByRole('alert')).toHaveTextContent('Dashboard unavailable')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(retry).toHaveBeenCalledOnce()
+    fireEvent.pointerDown(document.body)
+    expect(screen.queryByRole('region', { name: 'Notifications' })).not.toBeInTheDocument()
+    rerender(<NotificationBell {...props} clusters={[{ ...cluster, active_errors: 0, active_warnings: 0, update_status: 'up_to_date' }]} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Notifications: 0 items' }))
+    expect(screen.getByText('No current errors, warnings or cluster updates.')).toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
   it('distinguishes current health counts from an empty event history and identifies clusters', () => {
     const navigate = vi.fn()
     const cluster = {

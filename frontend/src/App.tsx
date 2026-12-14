@@ -1,10 +1,11 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Bell,
   BookOpen,
   Boxes,
   CheckCircle2,
@@ -937,6 +938,13 @@ function App() {
             )}
           </form>
           <div className="topbar-tools">
+            <NotificationBell
+              clusters={dashboard.clusters}
+              loading={dashboardQuery.isLoading}
+              error={dashboardQuery.isError ? dashboardQuery.error : undefined}
+              onRetry={() => void dashboardQuery.refetch()}
+              onOpenRoute={navigate}
+            />
             <label className="range-select">
               <Clock3 size={15} />
               <span className="sr-only">{t('timeRange')}</span>
@@ -1705,6 +1713,82 @@ export function EventCharts({
   )
 }
 
+export function NotificationBell({
+  clusters, loading, error, onRetry, onOpenRoute,
+}: {
+  clusters: Cluster[]
+  loading: boolean
+  error?: unknown
+  onRetry: () => void
+  onOpenRoute: (path: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const container = useRef<HTMLDivElement>(null)
+  const button = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !container.current?.contains(event.target)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', closeOutside)
+    return () => document.removeEventListener('pointerdown', closeOutside)
+  }, [open])
+  const notifications = clusters.flatMap((cluster) => {
+    const path = `/clusters/${encodeURIComponent(cluster.id)}`
+    const items = []
+    if (typeof cluster.active_errors === 'number' && cluster.active_errors > 0) items.push({
+      id: `${cluster.id}:error`, label: `${formatNumber(cluster.active_errors)} critical health error(s)`,
+      source: 'Azure Local Insights', name: cluster.name, path: `${path}?tab=events`, tone: 'error',
+    })
+    if (typeof cluster.active_warnings === 'number' && cluster.active_warnings > 0) items.push({
+      id: `${cluster.id}:warning`, label: `${formatNumber(cluster.active_warnings)} health warning(s)`,
+      source: 'Azure Local Insights', name: cluster.name, path: `${path}?tab=events`, tone: 'warning',
+    })
+    if (cluster.update_status === 'available') items.push({
+      id: `${cluster.id}:update`, label: 'Cluster update available',
+      source: 'Azure Local update summary', name: cluster.name, path: `${path}?tab=updates`, tone: 'update',
+    })
+    return items
+  })
+  const incomplete = clusters.some((cluster) =>
+    cluster.active_errors === null || cluster.active_warnings === null
+    || !['available', 'up_to_date'].includes(cluster.update_status),
+  )
+  return (
+    <div className="notification-menu" ref={container} onBlur={(event) => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+    }} onKeyDown={(event) => {
+      if (event.key === 'Escape') {
+        setOpen(false)
+        button.current?.focus()
+      }
+    }}>
+      <button className="icon-button notification-bell" ref={button} aria-label={`Notifications: ${notifications.length} items`} aria-expanded={open} aria-controls="notifications-panel" onClick={() => setOpen((value) => !value)}>
+        <Bell size={18} />
+        {!loading && !error && notifications.length > 0 && <span className="notification-badge" aria-hidden="true">{notifications.length > 99 ? '99+' : notifications.length}</span>}
+      </button>
+      {open && <section className="notification-panel" id="notifications-panel" aria-label="Notifications">
+        <h2>Notifications</h2>
+        <p>Current cluster health and updates for the accessible clusters in this view. Not an unread-message count.</p>
+        {loading ? <p>Loading notifications…</p>
+          : error ? <ErrorState error={error} onRetry={onRetry} />
+          : <>
+              {incomplete && <p role="status">Some health or update data is unavailable; this list may be incomplete.</p>}
+              {notifications.length === 0 && <p>{clusters.length === 0 ? 'No accessible clusters in this view.' : incomplete ? 'No notifications in the available data.' : 'No current errors, warnings or cluster updates.'}</p>}
+              {notifications.map((item) => <button key={item.id} className={`notification-item notification-${item.tone}`} onClick={() => {
+                setOpen(false)
+                onOpenRoute(item.path)
+              }}>
+                {item.tone === 'update' ? <PackageCheck size={17} /> : <TriangleAlert size={17} />}
+                <span><strong>{item.name}</strong><span>{item.label}</span><small>{item.source}</small></span><ChevronRight size={14} />
+              </button>)}
+              <p>Health counts do not include individual fault details or guarantee matching historical events.</p>
+            </>}
+      </section>}
+    </div>
+  )
+}
+
 const ALERT_SEVERITIES: Record<string, string> = {
   Sev0: 'Critical', Sev1: 'Error', Sev2: 'Warning', Sev3: 'Informational', Sev4: 'Verbose',
 }
@@ -1750,7 +1834,7 @@ export function MetricHistoryChart({
   return (
     <section className="detail-panel chart-panel">
       <div className="panel-title-row">
-        <div><h2>{title}</h2><p>{description}</p></div>
+        <div><h2>{title}</h2><p>{description}</p>{metric && <p>Metric: {metric} · Unit: {unit || 'Unavailable'}</p>}</div>
         {showMetricPicker && metrics.length > 0 && (
           <label className="metric-picker">
             <span>Metric</span>
@@ -1764,6 +1848,7 @@ export function MetricHistoryChart({
           </label>
         )}
       </div>
+      {/^vm memory assigned$/i.test(metric) && <p className="chart-source">Assigned memory is runtime allocation, not guest usage or configured startup memory. Historical Total/Count samples are excluded because they sum measurements rather than report capacity.</p>}
       {loading ? (
         <div className="chart-empty"><span className="loading-line" /> Loading metric history…</div>
       ) : error ? (
@@ -1772,7 +1857,9 @@ export function MetricHistoryChart({
         <div className="chart-empty">
           <Activity size={21} />
           <span>
-            {nodeName || virtualMachine
+            {preference === 'cpu' || preference === 'vm-cpu'
+              ? `No historical CPU data is available${virtualMachine ? ` for ${virtualMachine.name}` : ''} in this period.`
+              : nodeName || virtualMachine
               ? `No historical ${preference === 'memory' ? 'memory' : 'metric'} data is available for ${nodeName ?? virtualMachine?.name} in this period.`
               : preference === 'memory'
                 ? 'No historical memory data is available for this period.'
@@ -1780,7 +1867,7 @@ export function MetricHistoryChart({
           </span>
         </div>
       ) : (
-        <div className="chart-wrap">
+        <div className="chart-wrap" role="img" aria-label={`${metric} history (${unit || 'unit unavailable'})`}>
           <ResponsiveContainer width="100%" height="100%">
             <LineChart data={chart.data}>
               <CartesianGrid strokeDasharray="3 5" vertical={false} stroke="var(--chart-grid)" />

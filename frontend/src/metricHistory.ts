@@ -68,12 +68,10 @@ export function preferredMetricName(
   preference: 'cpu' | 'vm-cpu' | 'memory' | 'all',
 ) {
   if (preference === 'cpu') {
-    return metrics.find((name) => name === 'Percentage CPU') ?? metrics[0] ?? ''
+    return metrics.find((name) => name === 'Percentage CPU') ?? ''
   }
   if (preference === 'vm-cpu') {
     return metrics.find((name) => name.toLowerCase() === 'vm percentage cpu')
-      ?? metrics.find((name) => name === 'Percentage CPU')
-      ?? metrics[0]
       ?? ''
   }
   if (preference === 'memory') {
@@ -139,6 +137,8 @@ export function buildMetricHistory(
 ) {
   const seriesByDimensions = new Map<string, { key: string; label: string; unit: string }>()
   const dataByTimestamp = new Map<string, Record<string, string | number>>()
+  const capacityMetric = /^(vm )?memory (assigned|available|used|maximum|minimum|startup|total)$/i.test(metricName)
+    || metricName.toLowerCase() === 'used memory bytes'
   for (const record of history) {
     if (
       canonicalMetricName(record.metric_name) !== metricName
@@ -147,6 +147,7 @@ export function buildMetricHistory(
     ) continue
     const dimensions = record.dimensions_json || '{}'
     const aggregation = record.aggregation || 'Observed'
+    if (capacityMetric && ['total', 'sum', 'count'].includes(aggregation.toLowerCase())) continue
     const seriesId = `${dimensions}\u001f${aggregation}\u001f${record.unit}`
     let series = seriesByDimensions.get(seriesId)
     if (!series) {
