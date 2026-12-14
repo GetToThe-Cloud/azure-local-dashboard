@@ -4,6 +4,8 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
 ### Security
 
 - Resolve the client IP from the Container Apps ingress entry in `X-Forwarded-For`, so forged headers cannot bypass login rate limiting or falsify audit records.
