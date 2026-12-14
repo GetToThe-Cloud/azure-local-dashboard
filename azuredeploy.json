@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "9307794075590885439"
+      "templateHash": "1223241397528110311"
     }
   },
   "parameters": {
@@ -39,31 +39,52 @@
     },
     "applicationImage": {
       "type": "string",
-      "defaultValue": "ghcr.io/buzzict/azure-local-dashboard:0.6.9",
+      "defaultValue": "ghcr.io/buzzict/azure-local-dashboard@sha256:038a80f0c563ae443cdeb4a70885c650fda1773b911f5ad5cfb05f33741217ac",
       "metadata": {
         "description": "Container image URI. Leave empty to deploy infrastructure only."
       }
     },
     "appVersion": {
       "type": "string",
-      "defaultValue": "0.6.9",
+      "defaultValue": "0.7.0",
       "metadata": {
         "description": "Image version and commit metadata."
       }
     },
     "gitSha": {
       "type": "string",
-      "defaultValue": "b1e988b483956c6fd03a22dd903ca6ded907ff41"
+      "defaultValue": "384588c9c080d0844a1726b6bcd949e0ebc3634c"
     },
     "buildTimestamp": {
       "type": "string",
-      "defaultValue": "2026-12-14T10:34:04.568Z"
+      "defaultValue": "2026-12-14T11:25:36.646Z"
     },
     "monitoringSubscriptionIds": {
       "type": "array",
       "defaultValue": [],
       "metadata": {
         "description": "Subscription IDs where the collector discovers Azure Local resources."
+      }
+    },
+    "monitoringResourceGroupIds": {
+      "type": "array",
+      "defaultValue": [],
+      "metadata": {
+        "description": "Optional resource group IDs that receive the Reader assignment instead of the monitored subscriptions. Include every group with Azure Local clusters, Arc machines, VM instances, custom locations, and Resource Bridges. Leave empty for subscription-level Reader."
+      }
+    },
+    "allowedIngressIpRanges": {
+      "type": "array",
+      "defaultValue": [],
+      "metadata": {
+        "description": "Optional IPv4 CIDR ranges allowed to reach the dashboard. Leave empty to allow all addresses."
+      }
+    },
+    "publicOrigin": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional public dashboard origin such as https://ops.example.com. Leave empty to derive it from the request host."
       }
     },
     "logAnalyticsWorkspaces": {
@@ -111,7 +132,7 @@
       "type": "securestring",
       "defaultValue": "",
       "metadata": {
-        "description": "One-time administrator bootstrap secret. Remove after the first administrator is created."
+        "description": "One-time administrator bootstrap secret of at least 32 characters. Remove after the first administrator is created."
       }
     },
     "location": {
@@ -398,6 +419,17 @@
         "configuration": {
           "activeRevisionsMode": "Single",
           "ingress": {
+            "copy": [
+              {
+                "name": "ipSecurityRestrictions",
+                "count": "[length(parameters('allowedIngressIpRanges'))]",
+                "input": {
+                  "name": "[format('allow-{0}', copyIndex('ipSecurityRestrictions'))]",
+                  "ipAddressRange": "[parameters('allowedIngressIpRanges')[copyIndex('ipSecurityRestrictions')]]",
+                  "action": "Allow"
+                }
+              }
+            ],
             "external": true,
             "targetPort": 8080,
             "transport": "auto",
@@ -415,7 +447,7 @@
                 "cpu": "[json('0.25')]",
                 "memory": "0.5Gi"
               },
-              "env": "[concat(createArray(createObject('name', 'APP_ENV', 'value', 'production'), createObject('name', 'APP_VERSION', 'value', parameters('appVersion')), createObject('name', 'GIT_SHA', 'value', parameters('gitSha')), createObject('name', 'BUILD_TIMESTAMP', 'value', parameters('buildTimestamp')), createObject('name', 'AZURE_CLIENT_ID', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), '2023-01-31').clientId), createObject('name', 'AZURE_TABLE_ENDPOINT', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.table), createObject('name', 'AZURE_BLOB_ENDPOINT', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.blob), createObject('name', 'AZURE_SUBSCRIPTIONS', 'value', join(parameters('monitoringSubscriptionIds'), ',')), createObject('name', 'LOG_ANALYTICS_WORKSPACES', 'value', string(parameters('logAnalyticsWorkspaces'))), createObject('name', 'COLLECTION_INTERVAL_MINUTES', 'value', string(parameters('collectionIntervalMinutes'))), createObject('name', 'UPDATE_COLLECTION_INTERVAL_HOURS', 'value', string(parameters('updateCollectionIntervalHours'))), createObject('name', 'RETENTION_DAYS', 'value', string(parameters('retentionDays')))), createArray(createObject('name', 'CONTAINER_APPS_UPDATE_JOB_RESOURCE_ID', 'value', if(empty(parameters('applicationImage')), '', resourceId('Microsoft.App/jobs', variables('updateJobName'))))), if(empty(parameters('bootstrapAdminToken')), createArray(), createArray(createObject('name', 'BOOTSTRAP_ADMIN_TOKEN', 'secretRef', 'bootstrap-admin-token'))))]"
+              "env": "[concat(createArray(createObject('name', 'APP_ENV', 'value', 'production'), createObject('name', 'APP_VERSION', 'value', parameters('appVersion')), createObject('name', 'GIT_SHA', 'value', parameters('gitSha')), createObject('name', 'BUILD_TIMESTAMP', 'value', parameters('buildTimestamp')), createObject('name', 'AZURE_CLIENT_ID', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), '2023-01-31').clientId), createObject('name', 'AZURE_TABLE_ENDPOINT', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.table), createObject('name', 'AZURE_BLOB_ENDPOINT', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.blob), createObject('name', 'AZURE_SUBSCRIPTIONS', 'value', join(parameters('monitoringSubscriptionIds'), ',')), createObject('name', 'LOG_ANALYTICS_WORKSPACES', 'value', string(parameters('logAnalyticsWorkspaces'))), createObject('name', 'COLLECTION_INTERVAL_MINUTES', 'value', string(parameters('collectionIntervalMinutes'))), createObject('name', 'UPDATE_COLLECTION_INTERVAL_HOURS', 'value', string(parameters('updateCollectionIntervalHours'))), createObject('name', 'RETENTION_DAYS', 'value', string(parameters('retentionDays')))), createArray(createObject('name', 'CONTAINER_APPS_UPDATE_JOB_RESOURCE_ID', 'value', if(empty(parameters('applicationImage')), '', resourceId('Microsoft.App/jobs', variables('updateJobName'))))), if(empty(parameters('publicOrigin')), createArray(), createArray(createObject('name', 'PUBLIC_ORIGIN', 'value', parameters('publicOrigin')))), if(empty(parameters('bootstrapAdminToken')), createArray(), createArray(createObject('name', 'BOOTSTRAP_ADMIN_TOKEN', 'secretRef', 'bootstrap-admin-token'))))]"
             }
           ],
           "scale": {
@@ -444,6 +476,7 @@
         "logAnalyticsRoles",
         "[resourceId('Microsoft.App/managedEnvironments', parameters('environmentName'))]",
         "readerRoles",
+        "resourceGroupReaderRoles",
         "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]",
         "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), variables('tableContributorRoleId')))]"
       ]
@@ -551,6 +584,7 @@
         "logAnalyticsRoles",
         "[resourceId('Microsoft.App/managedEnvironments', parameters('environmentName'))]",
         "readerRoles",
+        "resourceGroupReaderRoles",
         "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]",
         "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), variables('tableContributorRoleId')))]"
       ]
@@ -814,12 +848,12 @@
     {
       "copy": {
         "name": "readerRoles",
-        "count": "[length(parameters('monitoringSubscriptionIds'))]"
+        "count": "[length(if(empty(parameters('monitoringResourceGroupIds')), parameters('monitoringSubscriptionIds'), createArray()))]"
       },
       "type": "Microsoft.Resources/deployments",
       "apiVersion": "2025-04-01",
-      "name": "[format('reader-{0}', uniqueString(parameters('monitoringSubscriptionIds')[copyIndex()], parameters('appName')))]",
-      "subscriptionId": "[parameters('monitoringSubscriptionIds')[copyIndex()]]",
+      "name": "[format('reader-{0}', uniqueString(if(empty(parameters('monitoringResourceGroupIds')), parameters('monitoringSubscriptionIds'), createArray())[copyIndex()], parameters('appName')))]",
+      "subscriptionId": "[if(empty(parameters('monitoringResourceGroupIds')), parameters('monitoringSubscriptionIds'), createArray())[copyIndex()]]",
       "location": "[resourceGroup().location]",
       "properties": {
         "expressionEvaluationOptions": {
@@ -854,6 +888,62 @@
               "type": "Microsoft.Authorization/roleAssignments",
               "apiVersion": "2022-04-01",
               "name": "[guid(subscription().id, parameters('principalId'), variables('readerRoleId'))]",
+              "properties": {
+                "principalId": "[parameters('principalId')]",
+                "principalType": "ServicePrincipal",
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('readerRoleId'))]"
+              }
+            }
+          ]
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName')))]"
+      ]
+    },
+    {
+      "copy": {
+        "name": "resourceGroupReaderRoles",
+        "count": "[length(parameters('monitoringResourceGroupIds'))]"
+      },
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2025-04-01",
+      "name": "[format('rg-reader-{0}', uniqueString(parameters('monitoringResourceGroupIds')[copyIndex()], parameters('appName')))]",
+      "subscriptionId": "[split(parameters('monitoringResourceGroupIds')[copyIndex()], '/')[2]]",
+      "resourceGroup": "[split(parameters('monitoringResourceGroupIds')[copyIndex()], '/')[4]]",
+      "properties": {
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "mode": "Incremental",
+        "parameters": {
+          "principalId": {
+            "value": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', format('{0}-identity', parameters('appName'))), '2023-01-31').principalId]"
+          }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "metadata": {
+            "_generator": {
+              "name": "bicep",
+              "version": "0.49.2.45890",
+              "templateHash": "14045560271934085860"
+            }
+          },
+          "parameters": {
+            "principalId": {
+              "type": "string"
+            }
+          },
+          "variables": {
+            "readerRoleId": "acdd72a7-3385-48ef-bd42-f606fba81ae7"
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "name": "[guid(resourceGroup().id, parameters('principalId'), variables('readerRoleId'))]",
               "properties": {
                 "principalId": "[parameters('principalId')]",
                 "principalType": "ServicePrincipal",
