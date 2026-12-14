@@ -2,7 +2,7 @@
 
 A low-cost, read-only operations dashboard for Azure Local clusters. The repository contains a React/TypeScript dashboard, FastAPI service, Azure Resource Graph and Azure Monitor Metrics collector, Azure Table/Blob persistence, Container Apps infrastructure, and GitHub Actions workflows.
 
-> **Implementation status:** this is the 0.6.7 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
+> **Implementation status:** this is the 0.6.8 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
 
 ## What works today
 
@@ -22,6 +22,7 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - Read-only Azure Local update summaries, update packages, and update-run progress/history from the supported ARM API; collection defaults to every six hours and does not trigger scans, prepare, or apply updates.
 - Live Azure Local ARM cluster status, connectivity, and last-sync metadata on dashboard and cluster detail views, separate from Insights health.
 - On-demand, read-only event history from configured Log Analytics workspaces, filtered by exact cluster grants, time range, and severity.
+- Overview health severity uses current Insights critical/warning counts; the daily chart separately counts Log Analytics events in UTC and does not represent historical active health. Counts across workspaces can overlap if the same events are ingested into multiple workspaces.
 - **Errors & warnings** and each cluster's **Events** tab also show Azure Monitor alert instances independently of Log Analytics. Select the same time range and condition as in the Azure portal to compare results. The default condition is **Fired**, with all severities included.
 - English-language, dark-default responsive dashboard with a persistent light/dark switch, URL-backed filters and time range, search, six API-backed KPIs, cluster tiles, freshness indicators, and accessible loading/empty/error states.
 - Cluster detail pages with URL-backed tabs, supported Azure Monitor metric history, Azure Local VM inventory, and optional node, volume, and aggregate VM-state snapshots from Insights.
@@ -47,6 +48,7 @@ Existing deployments check GitHub for a newer stable release hourly through the 
 These features are **not implemented yet** and must not be interpreted as collected or supported:
 
 - Per-VM power and health details, persistent event history independent of Log Analytics retention, and historical Insights snapshots.
+- Existing VM checkpoint/snapshot inventory: the Insights `Snapshotting` state counts VMs temporarily in that state, not stored snapshots.
 - Update-run history is exposed from Azure's update API and cached in the latest summary; it is not archived independently for 365 days.
 - Subscription/workspace/cluster selection, collection-interval settings, and historical backfill. Log Analytics workspace IDs and subscription IDs must currently be provided during deployment; the app does not enable Insights, install agents, or create DCRs.
 - Full cluster-configuration screens. User management and audit screens are Platform Admin-only; collector status and storage-threshold settings are available to Operations Admin. Backend authorization remains the enforcement boundary.
@@ -55,6 +57,8 @@ These features are **not implemented yet** and must not be interpreted as collec
 - Private endpoints/VNet integration, Key Vault integration, rollback beyond the updater's best-effort restoration of previous container templates, and real-Azure integration tests.
 
 The Azure Local metrics integration is deliberately capability-driven: it intersects the official documented metric catalog with each resource's live metric definitions and keeps dimension-specific time series separate. Insights snapshots and the event-history API are optional and require configured, accessible Log Analytics workspaces. Event queries use exact cluster ARM resource IDs and enforce cluster permissions in the backend; results follow the workspace's retention and ingestion delay. Update visibility uses read-only Azure Local ARM update-summary, update-package, and update-run APIs; the app never invokes update scans or execution. Without recent Insights data, health remains `unknown`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the sources and remaining gaps.
+
+VM state totals from Insights include all VMs reported by the cluster and may include infrastructure VMs such as the Arc resource bridge. Azure Resource Graph inventory contains Azure Local VM instances; these totals are not directly comparable. When inventory is unavailable, the VM total can fall back to Insights. Azure Monitor alerts are matched to accessible clusters and their discovered Arc nodes and Azure Local VM resources; alerts whose target is not one of those resources cannot be associated reliably.
 
 ## Local development
 

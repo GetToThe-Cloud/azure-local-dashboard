@@ -52,6 +52,7 @@ describe('collector refresh', () => {
       last_successful_update_at: null, last_collected_at: version, latest_metrics: {},
       insights_status: 'available',
       insights_event_timestamps: { '3000': version },
+      vm_states: { running: 3, snapshotting: 0 },
       nodes: [{
         name: 'AZL-N02', health_status: 'healthy', status_codes: [],
         cpu_usage_percent: 42, total_memory_bytes: 64_000_000_000,
@@ -104,7 +105,7 @@ describe('collector refresh', () => {
         case '/api/alerts': payload = {
           status: 'available', truncated: false, alerts: [{
             id: 'alert-id', name: 'VM memory pressure', cluster_name: 'Cluster A',
-            target_resource_id: '/subscriptions/sub/machines/AZL-N02',
+            target_resource_id: '/subscriptions/sub/providers/Microsoft.HybridCompute/machines/vm-01/providers/Microsoft.AzureStackHCI/virtualMachineInstances/default',
             severity: 'Sev3', condition: 'Fired', fired_at: '2026-12-10T11:45:00Z',
           }],
         }; break
@@ -163,6 +164,8 @@ describe('collector refresh', () => {
     const alertRow = screen.getByText('VM memory pressure').closest('.inventory-row')
     expect(alertRow).toHaveTextContent('Informational')
     expect(alertRow).toHaveTextContent('Fired')
+    expect(alertRow).toHaveTextContent('Cluster A')
+    expect(alertRow).toHaveTextContent('vm-01')
     const alertRequest = () => new URL(calls('/api/alerts').at(-1)!, window.location.origin).searchParams
     expect(alertRequest().get('cluster_id')).toBe('cluster-a')
     expect(alertRequest().get('condition')).toBe('Fired')
@@ -209,6 +212,10 @@ describe('collector refresh', () => {
       window.dispatchEvent(new PopStateEvent('popstate'))
     })
     await advance(500)
+    expect(screen.getByText(/Snapshotting is a temporary VM state/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Snapshotting/ }))
+    expect(screen.getByText(/existing snapshots are not listed/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /^Close$/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Open vm-host-02 details' }))
     await advance(500)
     expect(screen.getByRole('heading', { name: 'vm-host-02' })).toBeInTheDocument()

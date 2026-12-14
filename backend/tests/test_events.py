@@ -279,7 +279,19 @@ def test_events_api_limits_query_to_user_cluster_permissions(
         {"id": hidden_id, "name": "hidden", "arc_node_resource_ids": [hidden_node_id]},
     ]
     logs_client = FakeLogsQueryClient(
-        [response_for_rows([make_event_row(allowed_node_id)])]
+        [
+            response_for_rows([make_event_row(allowed_node_id)]),
+            SimpleNamespace(
+                status=LogsQueryStatus.SUCCESS,
+                tables=[SimpleNamespace(
+                    columns=["_ResourceId", "day", "severity", "count"],
+                    rows=[
+                        (allowed_id, datetime(2026, 12, 10, tzinfo=UTC), "critical", 2),
+                        (allowed_node_id, datetime(2026, 12, 10, tzinfo=UTC), "warning", 3),
+                    ],
+                )],
+            ),
+        ]
     )
     settings = replace(
         client.app.state.settings,
@@ -294,18 +306,39 @@ def test_events_api_limits_query_to_user_cluster_permissions(
     with TestClient(app) as configured_client:
         login_restricted_operator(configured_client, allowed_id)
 
-        response = configured_client.get("/api/events")
+        response = configured_client.get("/api/events", params={"include_daily": "true"})
 
         assert response.status_code == 200
         payload = response.json()
         assert payload["status"] == "available"
         assert [event["cluster_name"] for event in payload["events"]] == ["visible"]
         assert payload["events"][0]["cluster_id"] == allowed_id
+        assert payload["daily"] == {
+            "status": "available",
+            "points": [{"day": "2026-12-10", "critical": 2, "error": 0, "warning": 3}],
+        }
         assert allowed_id in logs_client.queries[0]["query"]
         assert allowed_node_id in logs_client.queries[0]["query"]
         assert hidden_id not in logs_client.queries[0]["query"]
         assert hidden_node_id not in logs_client.queries[0]["query"]
+        daily_query = logs_client.queries[1]["query"]
+        assert allowed_id in daily_query and allowed_node_id in daily_query
+        assert hidden_id not in daily_query and hidden_node_id not in daily_query
+        assert "bin(TimeGenerated, 1d)" in daily_query
+        assert "take " not in daily_query
         assert logs_client.closed
+
+        logs_client.responses = iter([
+            response_for_rows([make_event_row(allowed_node_id)]),
+            HttpResponseError(message="Daily query unavailable"),
+        ])
+        failure_response = configured_client.get(
+            "/api/events", params={"include_daily": "true", "severity": "warning"}
+        )
+        assert failure_response.status_code == 200
+        assert failure_response.json()["daily"] == {"status": "unavailable", "points": []}
+        assert "'Error'" in logs_client.queries[-1]["query"]
+        assert "'Critical'" in logs_client.queries[-1]["query"]
 
 
 def test_monitor_alerts_without_logs_respect_grants_and_portal_filters(client: TestClient) -> None:
@@ -318,9 +351,18 @@ def test_monitor_alerts_without_logs_respect_grants_and_portal_filters(client: T
     hidden_node = (
         "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.HybridCompute/machines/node-02"
     )
+    allowed_vm = (
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.HybridCompute/machines/vm-01"
+    )
+    hidden_vm = (
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.HybridCompute/machines/vm-02"
+    )
+    vm_instance = allowed_vm + "/providers/Microsoft.AzureStackHCI/virtualMachineInstances/default"
     state.monitoring_store.summary["clusters"] = [
-        {"id": allowed, "name": "visible", "arc_node_resource_ids": [allowed_node]},
-        {"id": hidden, "name": "hidden", "arc_node_resource_ids": [hidden_node]},
+        {"id": allowed, "name": "visible", "arc_node_resource_ids": [allowed_node],
+         "virtual_machines": [{"id": allowed_vm}]},
+        {"id": hidden, "name": "hidden", "arc_node_resource_ids": [hidden_node],
+         "virtual_machines": [{"id": hidden_vm}]},
     ]
     app = create_app(
         replace(state.settings, subscriptions=("sub",)), state.repository, state.monitoring_store,
@@ -328,11 +370,18 @@ def test_monitor_alerts_without_logs_respect_grants_and_portal_filters(client: T
     params = {"start": "2026-12-10T09:00:00Z", "end": "2026-12-11T09:00:00Z"}
     row = {
         "id": "alert-1", "name": "Memory pressure", "target": allowed.upper(),
+        "matched_target": allowed.upper(),
         "condition": "Fired", "severity": "Sev3", "fired_at": "2026-12-11T07:42:00Z",
     }
     node_row = {
         "id": "alert-node", "name": "Node heartbeat", "target": allowed_node,
+        "matched_target": allowed_node,
         "condition": "Fired", "severity": "Sev1", "fired_at": "2026-12-11T07:40:00Z",
+    }
+    vm_row = {
+        "id": "alert-vm", "name": "VM disconnected", "target": vm_instance,
+        "matched_target": allowed_vm,
+        "condition": "Fired", "severity": "Sev1", "fired_at": "2026-12-11T07:38:00Z",
     }
     with (
         TestClient(app) as api,
@@ -341,10 +390,12 @@ def test_monitor_alerts_without_logs_respect_grants_and_portal_filters(client: T
     ):
         graph = factory.return_value.__enter__.return_value
         graph.resources.return_value.data = [
-            dict(row, id="other", target=hidden),
-            dict(node_row, id="hidden-node", target=hidden_node),
+            dict(row, id="other", target=hidden, matched_target=hidden),
+            dict(node_row, id="hidden-node", target=hidden_node, matched_target=hidden_node),
+            dict(vm_row, id="hidden-vm", target=hidden_vm, matched_target=hidden_vm),
             row,
             node_row,
+            vm_row,
         ]
         assert api.get("/api/alerts", params=params).status_code == 401
         login_restricted_operator(api, allowed)
@@ -371,12 +422,24 @@ def test_monitor_alerts_without_logs_respect_grants_and_portal_filters(client: T
                 "severity": "Sev1",
                 "fired_at": "2026-12-11T07:40:00Z",
             },
+            {
+                "id": "alert-vm",
+                "name": "VM disconnected",
+                "cluster_name": "visible",
+                "target_resource_id": vm_instance,
+                "condition": "Fired",
+                "severity": "Sev1",
+                "fired_at": "2026-12-11T07:38:00Z",
+            },
         ]
         request = graph.resources.call_args.args[0]
         assert request.subscriptions == ["sub"]
         assert allowed.lower() in request.query and allowed_node.lower() in request.query
+        assert allowed_vm.lower() in request.query
         assert hidden.lower() not in request.query and hidden_node.lower() not in request.query
+        assert hidden_vm.lower() not in request.query
         assert "alertTargetIDs" in request.query
+        assert "virtualmachineinstances" in request.query
         assert 'condition =~ "Fired"' in request.query
         assert "where severity" not in request.query
         assert all(value in request.query for value in params.values())
@@ -388,6 +451,45 @@ def test_monitor_alerts_without_logs_respect_grants_and_portal_filters(client: T
         assert 'condition =~ "Resolved"' in query and 'severity =~ "Sev2"' in query
         graph.resources.side_effect = HttpResponseError(message="Resource Graph unavailable")
         assert api.get("/api/alerts", params=params).status_code == 502
+
+
+def test_daily_event_counts_report_partial_workspace_failure(client: TestClient) -> None:
+    state = client.app.state
+    cluster_id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.AzureStackHCI/clusters/a"
+    state.monitoring_store.summary["clusters"] = [{"id": cluster_id, "name": "a"}]
+    workspace = LogAnalyticsWorkspace(
+        workspace_id="00000000-0000-0000-0000-000000000001",
+        resource_id="/subscriptions/sub/resourceGroups/rg/providers/Microsoft.OperationalInsights/workspaces/a",
+        subscription_id="sub",
+        resource_group="rg",
+        name="a",
+    )
+    second = replace(workspace, workspace_id="00000000-0000-0000-0000-000000000002")
+    daily = SimpleNamespace(
+        status=LogsQueryStatus.SUCCESS,
+        tables=[SimpleNamespace(
+            columns=["_ResourceId", "day", "severity", "count"],
+            rows=[(cluster_id, "2026-12-10T00:00:00Z", "error", 4)],
+        )],
+    )
+    logs = FakeLogsQueryClient([
+        response_for_rows([]), daily,
+        response_for_rows([]), HttpResponseError(message="Daily query unavailable"),
+    ])
+    app = create_app(
+        replace(state.settings, log_analytics_workspaces=(workspace, second)),
+        state.repository, state.monitoring_store, logs_query_client_factory=lambda: logs,
+    )
+    with TestClient(app) as api:
+        bootstrap_admin(api)
+        response = api.get("/api/events", params={"include_daily": "true", "severity": "warning"})
+        assert response.status_code == 200
+        assert response.json()["daily"] == {
+            "status": "partial",
+            "points": [{"day": "2026-12-10", "critical": 0, "error": 4, "warning": 0}],
+        }
+        assert "'Error'" not in logs.queries[0]["query"]
+        assert "'Error'" in logs.queries[1]["query"]
 
 
 def test_events_api_surfaces_workspace_query_failures_with_correlation_id(

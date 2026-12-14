@@ -11,6 +11,7 @@ import {
   DetailDrawer,
   EmptyState,
   ErrorState,
+  EventCharts,
   EventsTable,
   KpiCard,
   LoadingKpis,
@@ -25,6 +26,40 @@ import {
 } from './App'
 
 describe('dashboard components', () => {
+  it('distinguishes current health counts from an empty event history and identifies clusters', () => {
+    const navigate = vi.fn()
+    const cluster = {
+      id: '/clusters/a', name: 'Cluster A', subscription_id: null, resource_group: null,
+      location: null, health_status: 'critical', node_count: null, vm_count: null,
+      total_storage_bytes: null, used_storage_bytes: null, active_errors: 1, active_warnings: 1,
+      current_version: null, update_status: 'unknown', last_successful_update_at: null,
+      last_collected_at: null, latest_metrics: {},
+    }
+    const result = {
+      status: 'empty', source: 'Log Analytics', queried_at: '2026-12-10T12:00:00Z',
+      start: '2026-12-09T12:00:00Z', end: '2026-12-10T12:00:00Z',
+      events: [], warnings: [], reason: null,
+      daily: { status: 'available' as const, points: [] },
+    }
+    const props = {
+      result, loading: false, error: undefined, onRetry: vi.fn(), clusters: [cluster],
+      activeErrors: 1, activeWarnings: 1, coverage: { event_clusters: 1, expected_clusters: 2 },
+      onOpenRoute: navigate,
+    }
+    const { rerender } = render(<EventCharts {...props} />)
+    expect(screen.getByText(/Current health counts can still be nonzero/)).toBeInTheDocument()
+    expect(screen.getByLabelText('Current health counts: 1 critical, 1 warning')).toBeInTheDocument()
+    expect(screen.getByText('1/2 clusters report health counts.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Cluster A/ }))
+    expect(navigate).toHaveBeenCalledWith('/clusters/%2Fclusters%2Fa')
+
+    rerender(<EventCharts {...props} result={{
+      ...result, daily: { status: 'partial', points: [{ day: '2026-12-10', critical: 2, error: 3, warning: 4 }] },
+    }} />)
+    expect(screen.getByRole('img', { name: /Daily Log Analytics/ })).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('partial')
+  })
+
   it('plots Azure CPU REST names and filters memory history to the selected node', () => {
     const timestamp = '2026-12-10T12:00:00Z'
     const history = [

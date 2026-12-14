@@ -29,10 +29,15 @@ import {
   Users,
 } from 'lucide-react'
 import {
+  Bar,
+  BarChart,
   CartesianGrid,
+  Cell,
   Legend,
   Line,
   LineChart,
+  Pie,
+  PieChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -267,6 +272,10 @@ type EventsResponse = {
   events: MonitoringEvent[]
   warnings: string[]
   reason: string | null
+  daily?: {
+    status: 'available' | 'partial' | 'unavailable'
+    points: { day: string; critical: number; error: number; warning: number }[]
+  } | null
 }
 
 type MonitorAlert = {
@@ -635,9 +644,10 @@ function App() {
     severity: eventSeverity,
     limit: url.pathname === '/' ? '20' : '250',
   })
+  if (url.pathname === '/') eventParams.set('include_daily', 'true')
   if (eventClusterId) eventParams.set('cluster_id', eventClusterId)
   const eventsQuery = useQuery({
-    queryKey: ['events', eventClusterId, eventSeverity, historyWindow.start.toISOString(), historyWindow.end.toISOString(), historyWindow.collectionVersion],
+    queryKey: ['events', eventClusterId, eventSeverity, url.pathname === '/', historyWindow.start.toISOString(), historyWindow.end.toISOString(), historyWindow.collectionVersion],
     queryFn: () => api<EventsResponse>(`/api/events?${eventParams.toString()}`),
     enabled: Boolean(user && eventsEnabled),
     refetchInterval: 5 * 60 * 1000,
@@ -1606,12 +1616,93 @@ export function TrendChart({
   )
 }
 
-function StackedBarChart(props: Omit<Parameters<typeof ChartPlaceholder>[0], 'title'>) {
-  return <ChartPlaceholder {...props} title="Errors & warnings per day" />
-}
-
-function SeverityDonut(props: Omit<Parameters<typeof ChartPlaceholder>[0], 'title'>) {
-  return <ChartPlaceholder {...props} title="Severity distribution" />
+export function EventCharts({
+  result, loading, error, onRetry, clusters, activeErrors, activeWarnings, coverage, onOpenRoute,
+}: {
+  result?: EventsResponse
+  loading: boolean
+  error: unknown
+  onRetry: () => void
+  clusters: Cluster[]
+  activeErrors: number | null
+  activeWarnings: number | null
+  coverage: { event_clusters: number; expected_clusters: number }
+  onOpenRoute: (path: string) => void
+}) {
+  const daily = result?.daily
+  const dailyPoints = useMemo(() => {
+    if (!result || !daily?.points.length) return []
+    const start = Date.parse(`${result.start.slice(0, 10)}T00:00:00Z`)
+    const end = Date.parse(`${result.end.slice(0, 10)}T00:00:00Z`)
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start || end - start > 366 * 86_400_000) return daily.points
+    const byDay = new Map(daily.points.map((point) => [point.day, point]))
+    const points = []
+    for (let time = start; time <= end; time += 86_400_000) {
+      const day = new Date(time).toISOString().slice(0, 10)
+      points.push(byDay.get(day) ?? { day, critical: 0, error: 0, warning: 0 })
+    }
+    return points
+  }, [daily, result])
+  const active = [
+    { name: 'Critical', value: activeErrors, color: 'var(--crit)' },
+    { name: 'Warning', value: activeWarnings, color: 'var(--warn)' },
+  ]
+  const affected = clusters.filter((cluster) =>
+    (cluster.active_errors ?? 0) > 0 || (cluster.active_warnings ?? 0) > 0,
+  )
+  return (
+    <>
+      <section className="detail-panel chart-panel">
+        <div className="panel-title-row"><div><h2>Errors & warnings per day</h2><p>Log Analytics event occurrences per UTC day in the selected period; not current health counts.</p></div><button className="text-button" onClick={() => onOpenRoute('/events')}>Events <ChevronRight size={14} /></button></div>
+        {loading ? <div className="chart-empty">Loading event history…</div>
+          : error ? <ErrorState error={error} onRetry={onRetry} />
+          : result?.status === 'unconfigured' ? <div className="chart-empty">No Log Analytics workspace is configured.</div>
+          : result?.status === 'no_clusters' ? <div className="chart-empty">No accessible clusters are available.</div>
+          : !daily || daily.status === 'unavailable' ? <div className="chart-empty">Daily event history could not be queried.</div>
+          : <>
+              {daily.status === 'partial' && <div className="warning-banner" role="status">Some workspaces could not be queried; event counts are partial.</div>}
+              {daily.points.length === 0 ? <div className="chart-empty">No matching events in this period. Current health counts can still be nonzero.</div>
+                : <div className="chart-wrap" role="img" aria-label="Daily Log Analytics event occurrences by severity">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={dailyPoints}>
+                        <CartesianGrid strokeDasharray="3 5" vertical={false} stroke="var(--chart-grid)" />
+                        <XAxis dataKey="day" tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 9 }} />
+                        <YAxis allowDecimals={false} tickLine={false} axisLine={false} tick={{ fill: 'var(--muted)', fontSize: 9 }} />
+                        <Tooltip contentStyle={{ background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--text)' }} />
+                        <Legend wrapperStyle={{ fontSize: 10 }} />
+                        <Bar dataKey="critical" name="Critical" stackId="events" fill="var(--crit)" />
+                        <Bar dataKey="error" name="Error" stackId="events" fill="var(--crit2)" />
+                        <Bar dataKey="warning" name="Warning" stackId="events" fill="var(--warn)" />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>}
+            </>}
+        <p className="chart-source">Source: Log Analytics Event table{result?.queried_at ? ` · Last checked: ${formatDate(result.queried_at)}` : ''} · workspace retention and ingestion delay apply. Overlapping workspaces may count events more than once.</p>
+      </section>
+      <section className="detail-panel chart-panel">
+        <div className="panel-title-row"><div><h2>Current health severity</h2><p>Latest Azure Local Insights critical and warning health counts, not event history or Azure Monitor alerts.</p></div></div>
+        <p className="chart-source">{coverage.event_clusters}/{coverage.expected_clusters} clusters report health counts.</p>
+        {activeErrors === null && activeWarnings === null
+          ? <div className="chart-empty">Current Insights health counts are unavailable.</div>
+          : <>
+              <div className="health-distribution" role="img" aria-label={`Current health counts: ${formatOptional(activeErrors)} critical, ${formatOptional(activeWarnings)} warning`}>
+                {(activeErrors ?? 0) + (activeWarnings ?? 0) > 0 && <div className="health-donut">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart><Pie data={active.filter((item) => item.value !== null)} dataKey="value" nameKey="name" innerRadius="60%" outerRadius="85%">
+                      {active.filter((item) => item.value !== null).map((item) => <Cell key={item.name} fill={item.color} />)}
+                    </Pie><Tooltip /></PieChart>
+                  </ResponsiveContainer>
+                </div>}
+                <div className="health-counts">{active.map((item) => <span key={item.name}><i style={{ background: item.color }} />{item.name}: <strong>{formatOptional(item.value)}</strong></span>)}</div>
+              </div>
+              {affected.map((cluster) => <button className="health-cluster" key={cluster.id} onClick={() => onOpenRoute(`/clusters/${encodeURIComponent(cluster.id)}`)}>
+                <span>{cluster.name}</span><span>{formatOptional(cluster.active_errors)} critical · {formatOptional(cluster.active_warnings)} warning</span><ChevronRight size={14} />
+              </button>)}
+            </>}
+        <p className="chart-source">Source: Azure Local Insights · details of individual health faults are not included in these counts.</p>
+      </section>
+    </>
+  )
 }
 
 const ALERT_SEVERITIES: Record<string, string> = {
@@ -1768,7 +1859,7 @@ function MonitorAlertsPanel({ clusterId, start, end }: { clusterId: string; star
           <div className="inventory-table">
             <div className="inventory-row inventory-heading alert-row"><span>Alert name</span><span>Severity</span><span>Condition</span><span>Cluster</span><span>Target</span><span>Fired at</span></div>
             {query.data.alerts.map((alert) => (
-              <div className="inventory-row alert-row" key={alert.id}>
+              <div className="inventory-row alert-row" key={`${alert.id}:${alert.target_resource_id}`}>
                 <strong>{alert.name}</strong><span>{ALERT_SEVERITIES[alert.severity] ?? alert.severity}</span>
                 <span>{alert.condition}</span><span>{alert.cluster_name}</span>
                 <span>{targetResourceName(alert.target_resource_id ?? '') || alert.cluster_name}</span>
@@ -1808,7 +1899,7 @@ export function EventsTable({
   return (
     <section className="detail-panel events-panel">
       <div className="panel-title-row">
-        <div><h2>Recent errors & warnings</h2><p>Read-only Azure Local health events from Log Analytics.</p></div>
+        <div><h2>Recent errors & warnings</h2><p>Log Analytics events in the selected period. Current Insights health counts are separate and may not have a matching event here.</p></div>
         <button className="text-button" onClick={() => onOpenRoute('/events')}>All events <ChevronRight size={14} /></button>
       </div>
       {onSeverityChange && (
@@ -1992,9 +2083,9 @@ function Dashboard({
               { label: `${formatOptional(data.health_counts.critical)} critical`, path: '/clusters?health=critical', tone: 'crit', onNavigate: onOpenRoute },
               { label: `${formatOptional(data.health_counts.warning)} warning`, path: '/clusters?health=warning', tone: 'warn', onNavigate: onOpenRoute },
             ]} />
-            <KpiCard label="Running VMs / total" value={`${formatOptional(data.running_vms)} / ${formatOptional(data.total_vms)}`} detail={`${coverageText(data.metric_coverage.vm_inventory_clusters, 'VM totals')} · ${coverageText(data.metric_coverage.vm_state_clusters, 'VM states')}`} icon={<Cpu size={17} />} accent="green" title={data.total_vms === null ? dataReason : undefined} onClick={() => onOpenRoute('/vms')} />
+            <KpiCard label="Running VMs (Insights)" value={formatOptional(data.running_vms)} detail={`${formatOptional(data.total_vms)} total (inventory or Insights) · ${coverageText(data.metric_coverage.vm_state_clusters, 'VM states')}`} icon={<Cpu size={17} />} accent="green" title="Insights counts may include infrastructure VMs and cannot be compared directly with Azure Local VM inventory." onClick={() => onOpenRoute('/vms')} />
             <KpiCard label="Storage used" value={data.storage_used_percent === null ? '—' : `${formatNumber(data.storage_used_percent)}%`} detail={data.storage_used_percent === null ? coverageText(data.metric_coverage.storage_clusters, 'storage values') : `${formatOptionalBytes(data.used_storage_bytes)} of ${formatOptionalBytes(data.total_storage_bytes)} · ${coverageText(data.metric_coverage.storage_clusters, 'storage values')}`} icon={<HardDrive size={17} />} accent="amber" title={data.storage_used_percent === null ? dataReason : undefined} onClick={() => onOpenRoute('/storage')} />
-            <KpiCard label="Active errors / warnings" value={`${formatOptional(data.active_errors)} / ${formatOptional(data.active_warnings)}`} detail={data.active_errors === null && data.active_warnings === null ? `Unavailable: no event metrics in Log Analytics · ${coverageText(data.metric_coverage.event_clusters, 'event metrics')}` : coverageText(data.metric_coverage.event_clusters, 'event metrics')} icon={<TriangleAlert size={17} />} accent="red" title={data.active_errors === null && data.active_warnings === null ? 'Unavailable: no event metrics in Log Analytics' : undefined} onClick={() => onOpenRoute('/events')} />
+            <KpiCard label="Current critical / warning" value={`${formatOptional(data.active_errors)} / ${formatOptional(data.active_warnings)}`} detail={`Insights health counts · ${coverageText(data.metric_coverage.event_clusters, 'health counts')}`} icon={<TriangleAlert size={17} />} accent="red" title="Current Insights health counts, not event history or Azure Monitor alert instances." onClick={() => onOpenRoute('/clusters')} />
             <KpiCard label="Cluster updates available" value={formatOptional(data.updates_available)} detail={data.updates_available === null ? 'Status unknown: update data has not been collected' : 'Available Azure Local cluster updates'} icon={<FileClock size={17} />} accent="violet" onClick={() => onOpenRoute('/updates')} />
             <KpiCard label="Average uptime" value={formatUptime(data.average_uptime_seconds)} detail={data.average_uptime_seconds === null ? 'Unavailable: uptime has not been collected' : 'Average across reported nodes'} icon={<Clock3 size={17} />} accent="slate" title={data.average_uptime_seconds === null ? 'Not collected yet' : undefined} onClick={() => onOpenRoute('/clusters')} />
           </section>
@@ -2015,8 +2106,7 @@ function Dashboard({
               onRetry={onStorageRetry}
               onPoint={onStoragePoint}
             />
-            <StackedBarChart description="Event history is not collected." source="Azure Local Insights" timestamp={null} intervalMinutes={collectionIntervalMinutes} target="/events" onOpenRoute={onOpenRoute} />
-            <SeverityDonut description="No event data is available to show severity distribution." source="Azure Local Insights" timestamp={null} intervalMinutes={collectionIntervalMinutes} target="/events" onOpenRoute={onOpenRoute} />
+            <EventCharts result={events} loading={eventsLoading} error={eventsUnavailable ? eventsError : undefined} onRetry={onEventsRetry} clusters={data.clusters} activeErrors={data.active_errors} activeWarnings={data.active_warnings} coverage={data.metric_coverage} onOpenRoute={onOpenRoute} />
           </div>
           <EventsTable
             result={events}
@@ -2366,7 +2456,7 @@ function ClusterDetail({
                       : 'Live Azure connectivity is unknown.'}
             />
             <DetailCard icon={<Server size={17} />} label="Nodes" value={formatOptional(cluster.node_count)} note={hasInsightsSnapshot ? `Reported by event 3000 · ${snapshotTimestampLabel(cluster.insights_event_timestamps?.['3000'], collectionIntervalMinutes)}` : 'Not collected yet: Azure Local Insights is unavailable.'} />
-            <DetailCard icon={<Cpu size={17} />} label="Virtual machines" value={formatOptional(cluster.vm_count)} note={`${formatOptional(cluster.running_vm_count)} running · ${cluster.vm_inventory_status === 'available' ? 'Inventory from Azure Resource Graph.' : cluster.vm_states ? 'Aggregated state from event 3003.' : 'VM state counts are unavailable.'}`} />
+            <DetailCard icon={<Cpu size={17} />} label="Virtual machines" value={formatOptional(cluster.vm_count)} note={`${formatOptional(cluster.running_vm_count)} running per Insights (may include infrastructure VMs) · ${cluster.vm_inventory_status === 'available' ? 'Inventory from Azure Resource Graph.' : cluster.vm_states ? 'Aggregated state from event 3003.' : 'VM state counts are unavailable.'}`} />
             <DetailCard icon={<HardDrive size={17} />} label="Storage used" value={formatOptionalBytes(cluster.used_storage_bytes)} note={hasInsightsSnapshot ? `Reported by Insights · ${snapshotTimestampLabel(cluster.insights_event_timestamps?.['3002'], collectionIntervalMinutes)}` : 'Unavailable: no capacity metric in Log Analytics.'} />
           </div>
           <details className="detail-panel latest-metrics-panel">
@@ -2527,11 +2617,11 @@ function ClusterDetail({
             )}
           </div>
           <div className="detail-panel">
-            <div className="panel-title-row"><div><h2>VM states</h2><p>Aggregated counts from Azure Local Insights event 3003.</p></div></div>
+            <div className="panel-title-row"><div><h2>VM states</h2><p>Aggregated counts from Azure Local Insights event 3003 may include infrastructure VMs not in the Azure Local inventory. Snapshotting is a temporary VM state, not a count of existing snapshots.</p></div></div>
             {cluster.vm_states ? (
               <div className="state-counts">
                 {Object.entries(cluster.vm_states).map(([state, count]) => (
-                  <button key={state} onClick={() => onOpenDetail(`VM state: ${capitalize(state)}`, `Count: ${formatNumber(count)}\nSource: Azure Local Insights event 3003`)}>
+                  <button key={state} onClick={() => onOpenDetail(`VM state: ${capitalize(state)}`, `Count: ${formatNumber(count)}\n${state === 'snapshotting' ? 'VMs currently in the snapshotting state; existing snapshots are not listed.\n' : ''}Source: Azure Local Insights event 3003`)}>
                     <span>{capitalize(state)}</span><strong>{formatNumber(count)}</strong>
                   </button>
                 ))}
@@ -3410,9 +3500,9 @@ export function VirtualMachinesOverview({
     <section className="page-section">
       <div className="page-heading"><div><div className="eyebrow">INVENTORY</div><h1>Virtual machines</h1><p className="page-subtitle">Azure Local VM instances across accessible clusters.</p></div></div>
       <div className="detail-grid">
-        <DetailCard icon={<Cpu size={17} />} label="Total" value={formatOptional(totalVms)} note={`${vmCountReportingClusters}/${clusters.length} clusters report VM totals.`} />
-        <DetailCard icon={<CheckCircle2 size={17} />} label="Running" value={formatOptional(runningVms)} note={`${vmStateReportingClusters}/${clusters.length} clusters report VM state counts.`} />
-        <DetailCard icon={<CircleHelp size={17} />} label="Stopped" value={formatOptional(stoppedVms)} note={`${vmStateReportingClusters}/${clusters.length} clusters report VM state counts.`} />
+        <DetailCard icon={<Cpu size={17} />} label="VM total" value={formatOptional(totalVms)} note={`${vmCountReportingClusters}/${clusters.length} clusters report totals from inventory or Insights.`} />
+        <DetailCard icon={<CheckCircle2 size={17} />} label="Running (Insights)" value={formatOptional(runningVms)} note={`${vmStateReportingClusters}/${clusters.length} clusters report VM state counts; may include infrastructure VMs.`} />
+        <DetailCard icon={<CircleHelp size={17} />} label="Stopped (Insights)" value={formatOptional(stoppedVms)} note={`${vmStateReportingClusters}/${clusters.length} clusters report VM state counts; may include infrastructure VMs.`} />
       </div>
       {!inventoryComplete && clusters.length > 0 && (
         <div className="warning-banner" role="status">
@@ -3722,7 +3812,9 @@ function LoadingCards() {
 const CHART_COLORS = ['#2f81f7', '#3fb950', '#d29922', '#a371f7', '#f85149', '#39c5cf']
 
 function targetResourceName(resourceId: string) {
-  return resourceId.split('/').filter(Boolean).at(-1) ?? ''
+  const parts = resourceId.split('/').filter(Boolean)
+  const instanceIndex = parts.findIndex((part) => part.toLowerCase() === 'virtualmachineinstances')
+  return instanceIndex >= 3 ? parts[instanceIndex - 3] : parts.at(-1) ?? ''
 }
 
 function formatMetricHistoryValue(value: number, unit: string) {

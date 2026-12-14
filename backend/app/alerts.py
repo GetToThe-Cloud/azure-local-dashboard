@@ -42,10 +42,15 @@ def query_cluster_alerts(
                     coalesce(todynamic(e.alertTargetIDs), dynamic([]))
                 )
                 | mv-expand target = alert_targets to typeof(string)
-                | project id, name, target,
+                | extend vm_parent = extract(
+                    @"(?i)^(.+)/providers/microsoft\\.azurestackhci/virtualmachineinstances/[^/]+$",
+                    1, target
+                )
+                | extend matched_target = iff(isnotempty(vm_parent), vm_parent, target)
+                | project id, name, target, matched_target,
                     severity = tostring(e.severity), condition = tostring(e.monitorCondition),
                     fired_at = todatetime(e.startDateTime)
-                | where target in~ ({literals})
+                | where matched_target in~ ({literals})
                 | where fired_at between (
                     datetime({isoformat(start)}) .. datetime({isoformat(end)})
                 )
@@ -54,10 +59,13 @@ def query_cluster_alerts(
                 query += f"| where condition =~ {json.dumps(condition)}\n"
             if severity != "all":
                 query += f"| where severity =~ {json.dumps(severity)}\n"
-            query += f"| order by fired_at desc, id asc | take {ALERT_LIMIT + 1}"
+            query += (
+                "| distinct id, name, target, matched_target, severity, condition, fired_at "
+                f"| order by fired_at desc, id asc | take {ALERT_LIMIT + 1}"
+            )
             response = graph.resources(QueryRequest(subscriptions=list(subscriptions), query=query))
             for row in response.data:
-                target = row["target"].casefold()
+                target = row["matched_target"].casefold()
                 if target in batch:
                     alerts.append({
                         "id": row["id"],

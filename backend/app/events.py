@@ -18,6 +18,48 @@ class EventQueryError(RuntimeError):
     pass
 
 
+def query_daily_health_events(
+    client: Any,
+    workspace_id: str,
+    cluster_ids: list[str],
+    start: datetime,
+    end: datetime,
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for offset in range(0, len(cluster_ids), RESOURCE_ID_BATCH_SIZE):
+        resource_ids = cluster_ids[offset : offset + RESOURCE_ID_BATCH_SIZE]
+        resource_literals = ", ".join(
+            "'" + resource_id.replace("'", "''") + "'" for resource_id in resource_ids
+        )
+        query = f"""
+        Event
+        | where TimeGenerated between (
+            datetime({_kusto_datetime(start)}) .. datetime({_kusto_datetime(end)})
+        )
+        | where _ResourceId in~ ({resource_literals})
+        | where EventLog in~ ({_event_log_literals()})
+        | where EventLevelName in~ ('Critical', 'Error', 'Warning')
+        | summarize count = count() by _ResourceId, day = bin(TimeGenerated, 1d),
+            severity = tolower(EventLevelName)
+        """
+        response = client.query_workspace(
+            workspace_id=workspace_id,
+            query=query,
+            timespan=end.astimezone(UTC) - start.astimezone(UTC),
+        )
+        if response.status != LogsQueryStatus.SUCCESS:
+            raise EventQueryError("Log Analytics returned a partial daily event result")
+        for table in response.tables:
+            columns = [
+                column if isinstance(column, str) else getattr(column, "name", None)
+                for column in table.columns
+            ]
+            if any(not isinstance(column, str) for column in columns):
+                raise EventQueryError("Log Analytics returned an invalid table schema")
+            records.extend(dict(zip(columns, row, strict=True)) for row in table.rows)
+    return records
+
+
 def query_health_events(
     client: Any,
     workspace_id: str,

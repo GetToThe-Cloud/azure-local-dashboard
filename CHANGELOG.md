@@ -4,6 +4,18 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-14
+
+### Added
+
+- Show current Insights health severity and affected clusters alongside daily Log Analytics event counts.
+
+### Fixed
+
+- Associate Azure Monitor alerts with discovered Azure Local VMs and show alert targets on mobile.
+- Distinguish VM inventory from Insights state counts and explain that snapshotting is a VM state, not an inventory of snapshots.
+- Explain the difference between current health counts and historical events, including partial workspace results.
+
 ## [0.6.7] - 2026-12-11
 
 ### Added

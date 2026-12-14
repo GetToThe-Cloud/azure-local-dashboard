@@ -19,7 +19,12 @@ from starlette.types import Scope
 
 from app.alerts import AlertCondition, AlertSeverity, query_cluster_alerts
 from app.container_apps import ContainerAppsJobStarter, ContainerAppsJobStartError
-from app.events import EventQueryError, normalize_event, query_health_events
+from app.events import (
+    EventQueryError,
+    normalize_event,
+    query_daily_health_events,
+    query_health_events,
+)
 from app.monitoring import BlobMonitoringStore, HistoryUnavailable, build_storage_history
 from app.release_updates import (
     UPDATE_EXECUTION_KEY,
@@ -679,6 +684,9 @@ def create_app(
             for node_id in item.get("arc_node_resource_ids", []):
                 if isinstance(node_id, str):
                     clusters[node_id] = cluster_name
+            for vm in item.get("virtual_machines") or []:
+                if isinstance(vm, dict) and isinstance(vm.get("id"), str):
+                    clusters[vm["id"]] = cluster_name
         if cluster_id and not clusters:
             raise HTTPException(status_code=404, detail="Cluster not found")
         if not config.subscriptions:
@@ -707,6 +715,7 @@ def create_app(
         cluster_id: str | None = Query(default=None, min_length=1),
         severity: str = "all",
         limit: int = Query(default=250, ge=1, le=500),
+        include_daily: bool = False,
     ) -> dict[str, Any]:
         _, user = authenticated(request, state_repository, config)
         require_usable_account(user)
@@ -801,6 +810,9 @@ def create_app(
         rows: list[dict[str, Any]] = []
         query_failures: list[str] = []
         successful_workspaces = 0
+        daily_rows: list[dict[str, Any]] = []
+        daily_failures = 0
+        daily_successes = 0
         try:
             for workspace in config.log_analytics_workspaces:
                 try:
@@ -822,6 +834,21 @@ def create_app(
                         extra={"workspace_id": workspace.workspace_id, "error": str(error)},
                     )
                     query_failures.append("A configured workspace query failed")
+                if include_daily:
+                    try:
+                        daily_rows.extend(
+                            query_daily_health_events(
+                                logs_client, workspace.workspace_id,
+                                list(visible_resource_ids.values()), start, end,
+                            )
+                        )
+                        daily_successes += 1
+                    except (EventQueryError, AzureSdkError) as error:
+                        logger.warning(
+                            "Log Analytics daily event query failed for configured workspace",
+                            extra={"workspace_id": workspace.workspace_id, "error": str(error)},
+                        )
+                        daily_failures += 1
         finally:
             logs_client.close()
             if credential is not None:
@@ -867,6 +894,38 @@ def create_app(
             key=lambda item: item["last_seen"],
             reverse=True,
         )[:limit]
+        daily_counts: dict[str, dict[str, Any]] = {}
+        for row in daily_rows:
+            resource_id = row.get("_ResourceId")
+            severity_value = row.get("severity")
+            count = row.get("count")
+            if (
+                not isinstance(resource_id, str)
+                or resource_id.casefold() not in resource_id_to_cluster
+                or severity_value not in {"critical", "error", "warning"}
+                or type(count) is not int
+                or count < 0
+            ):
+                raise HTTPException(status_code=502, detail="Invalid daily event query result")
+            try:
+                raw_day = row["day"]
+                day = (
+                    raw_day.astimezone(UTC)
+                    if isinstance(raw_day, datetime) and raw_day.tzinfo is not None
+                    else parse_datetime(raw_day) if isinstance(raw_day, str)
+                    else None
+                )
+                if day is None:
+                    raise ValueError("Invalid day")
+                day = day.date().isoformat()
+            except (KeyError, TypeError, ValueError):
+                raise HTTPException(
+                    status_code=502, detail="Invalid daily event query result"
+                ) from None
+            point = daily_counts.setdefault(
+                day, {"day": day, "critical": 0, "error": 0, "warning": 0}
+            )
+            point[severity_value] += count
         return {
             "status": "partial" if query_failures else ("available" if events else "empty"),
             "source": "Log Analytics Event table",
@@ -875,6 +934,17 @@ def create_app(
             "end": end.astimezone(UTC),
             "events": events,
             "warnings": sorted(set(query_failures)),
+            "daily": (
+                {
+                    "status": (
+                        "unavailable" if not daily_successes
+                        else "partial" if daily_failures
+                        else "available"
+                    ),
+                    "points": sorted(daily_counts.values(), key=lambda item: item["day"]),
+                }
+                if include_daily else None
+            ),
             "reason": (
                 "No matching events were found in configured workspaces; results follow "
                 "workspace retention and ingestion delay"
