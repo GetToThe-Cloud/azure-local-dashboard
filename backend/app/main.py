@@ -7,11 +7,14 @@ import secrets
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
+import jwt
 from azure.core.exceptions import AzureError as AzureSdkError
+from azure.identity import DefaultAzureCredential
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,7 +22,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Scope
 
 from app.alerts import AlertCondition, AlertSeverity, query_cluster_alerts
+from app.collector import CollectorAlreadyRunning, CollectorLease
 from app.container_apps import ContainerAppsJobStarter, ContainerAppsJobStartError
+from app.entra import ENTRA_HOST, ENTRA_KEY, ENTRA_ROLES, https_origin, validate_identity
 from app.events import (
     EventQueryError,
     normalize_event,
@@ -59,6 +64,7 @@ from app.settings import Settings
 from app.updates import (
     AzureLocalUpdateClient,
     collect_cluster_live_status,
+    collect_cluster_updates,
     update_collection_error_code,
     update_collection_failure_status,
 )
@@ -145,6 +151,20 @@ class MonitoringSettingsBody(StrictModel):
     storage_critical_percent: int = Field(strict=True, ge=2, le=99)
 
 
+class EntraSetupBody(StrictModel):
+    client_id: uuid.UUID
+    group_ids: dict[str, uuid.UUID] = Field(max_length=len(ENTRA_ROLES))
+
+
+class EntraScopesBody(StrictModel):
+    cluster_permissions: list[str] = Field(max_length=250)
+
+
+class EntraLoginBody(StrictModel):
+    state: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    id_token: str = Field(min_length=1, max_length=16384)
+
+
 def create_app(
     settings: Settings | None = None,
     repository: StateRepository | None = None,
@@ -153,6 +173,7 @@ def create_app(
     logs_query_client_factory: Callable[[], Any] | None = None,
     arm_json_client_factory: Callable[[], Any] | None = None,
     job_start_client_factory: Callable[[], Any] | None = None,
+    collector_job_start_client_factory: Callable[[], Any] | None = None,
 ) -> FastAPI:
     config = settings or Settings.from_env()
     config.validate_runtime()
@@ -177,6 +198,60 @@ def create_app(
     app.state.logs_query_client_factory = logs_query_client_factory
     app.state.arm_json_client_factory = arm_json_client_factory
     app.state.job_start_client_factory = job_start_client_factory
+    entra_origin = (
+        https_origin(config.public_origin or config.entra_default_origin or "")
+        if config.entra_tenant_id
+        else None
+    )
+    entra_tenant = str(uuid.UUID(config.entra_tenant_id)) if config.entra_tenant_id else None
+
+    def active_entra() -> dict[str, Any] | None:
+        record = state_repository.get(ENTRA_KEY) if entra_tenant else None
+        if not record or record[0].get("status") != "enabled":
+            return None
+        provider = record[0]
+        if provider["tenant_id"] != entra_tenant or provider["origin"] != entra_origin:
+            return None
+        return provider
+
+    def local_platform_admin(request: Request) -> dict[str, Any]:
+        session, actor = authenticated(request, state_repository, config)
+        require_role(actor, "Platform Admin")
+        require_usable_account(actor)
+        if "entra_user" in session:
+            raise HTTPException(
+                status_code=403, detail="A local Platform Admin must manage the identity provider"
+            )
+        return actor
+
+    def write_entra_settings(
+        previous: tuple[dict[str, Any], str | int] | None, updated: dict[str, Any],
+    ) -> None:
+        saved = (
+            state_repository.compare_and_swap(ENTRA_KEY, updated, previous[1])
+            if previous else state_repository.create(ENTRA_KEY, updated)
+        )
+        if not saved:
+            raise HTTPException(
+                status_code=409, detail="Entra configuration changed. Reload first."
+            )
+
+    @contextmanager
+    def cluster_arm_client():
+        factory = app.state.arm_json_client_factory
+        if factory is not None:
+            client = factory()
+            try:
+                yield client
+            finally:
+                client.close()
+            return
+        with DefaultAzureCredential(exclude_interactive_browser_credential=True) as credential:
+            client = AzureLocalUpdateClient(credential)
+            try:
+                yield client
+            finally:
+                client.close()
 
     def with_live_cluster_status(clusters: list[dict[str, Any]]) -> list[dict[str, Any]]:
         enriched = [dict(cluster) for cluster in clusters]
@@ -197,15 +272,7 @@ def create_app(
                 )
             return enriched
 
-        credential = None
-        if factory is None:
-            from azure.identity import DefaultAzureCredential
-
-            credential = DefaultAzureCredential(exclude_interactive_browser_credential=True)
-            arm_client = AzureLocalUpdateClient(credential)
-        else:
-            arm_client = factory()
-        try:
+        with cluster_arm_client() as arm_client:
             for cluster in enriched:
                 checked_at = isoformat(utc_now())
                 try:
@@ -234,10 +301,6 @@ def create_app(
                             "live_status_error": error_code,
                         }
                     )
-        finally:
-            arm_client.close()
-            if credential is not None:
-                credential.close()
         return enriched
 
     @app.middleware("http")
@@ -246,7 +309,13 @@ def create_app(
         request.state.correlation_id = correlation_id
         response = await call_next(request)
         response.headers["X-Correlation-ID"] = correlation_id
-        response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        policy = (
+            CONTENT_SECURITY_POLICY.replace(
+                "connect-src 'self'", f"connect-src 'self' {ENTRA_HOST}"
+            )
+            if entra_origin and request.url.path == "/entra/callback" else CONTENT_SECURITY_POLICY
+        )
+        response.headers.setdefault("Content-Security-Policy", policy)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -280,6 +349,7 @@ def create_app(
         return {
             "bootstrap_available": bool(config.bootstrap_admin_token) and not initialized,
             "bootstrap_initialized": initialized,
+            **({"entra_available": True} if active_entra() else {}),
         }
 
     @app.get("/api/auth/csrf")
@@ -432,6 +502,199 @@ def create_app(
             "force_password_reset": user.get("force_password_reset", False),
             "expires_at": session["expires_at"],
         }
+
+    @app.get("/api/admin/entra")
+    def entra_settings(request: Request) -> dict[str, Any]:
+        local_platform_admin(request)
+        provider = active_entra()
+        return {
+            "available": bool(entra_origin and entra_tenant),
+            "enabled": provider is not None,
+            "tenant_id": entra_tenant,
+            "group_ids": provider["group_ids"] if provider else {},
+            "cluster_permissions": provider["cluster_permissions"] if provider else [],
+        }
+
+    @app.post("/api/admin/entra/installer")
+    def download_entra_installer(request: Request) -> Response:
+        actor = local_platform_admin(request)
+        if not entra_origin or not entra_tenant:
+            raise HTTPException(status_code=503, detail="Entra setup requires an Azure deployment")
+        previous = state_repository.get(ENTRA_KEY)
+        if previous and previous[0]["status"] == "enabled":
+            raise HTTPException(
+                status_code=409, detail="Disable Entra before creating an installer"
+            )
+        ticket = secrets.token_urlsafe(32)
+        resource_key = (previous[0].get("resource_key") if previous else None) or uuid.uuid4().hex
+        source = Path(__file__).with_name("entra_installer.py").read_text(encoding="utf-8")
+        install_config = {
+            "tenant_id": entra_tenant, "origin": entra_origin, "ticket": ticket,
+            "roles": ENTRA_ROLES, "resource_key": resource_key,
+        }
+        write_entra_settings(previous, {
+            "status": "pending", "ticket_hash": digest(ticket), "initiator_id": actor["id"],
+            "resource_key": resource_key, "tenant_id": entra_tenant, "origin": entra_origin,
+            "expires_at": isoformat(utc_now() + timedelta(minutes=45)),
+        })
+        append_audit(state_repository, request, "entra.setup_requested", actor["id"], config)
+        return Response(
+            f"{source}\n\nrun_installer({install_config!r})\n",
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": 'attachment; filename="localops-entra-setup.py"'},
+        )
+
+    def authorized_installer(
+        request: Request, authorization: str,
+    ) -> tuple[dict[str, Any], str | int]:
+        enforce_rate_limit(state_repository, "entra-setup-ip", client_ip(request, config))
+        previous = state_repository.get(ENTRA_KEY)
+        pending = previous[0] if previous else {}
+        ticket = authorization.removeprefix("Bearer ")
+        if (
+            not previous or not entra_origin or not entra_tenant
+            or pending.get("status") != "pending"
+            or pending.get("tenant_id") != entra_tenant or pending.get("origin") != entra_origin
+            or not authorization.startswith("Bearer ")
+            or not hmac.compare_digest(digest(ticket), pending["ticket_hash"])
+            or parse_datetime(pending["expires_at"]) <= utc_now()
+        ):
+            raise HTTPException(status_code=403, detail="Invalid or expired Entra installer")
+        actor = state_repository.get(f"user:{pending['initiator_id']}")
+        if not actor or not is_active_platform_admin(actor[0]):
+            raise HTTPException(status_code=403, detail="Installer authorization no longer active")
+        return previous
+
+    @app.post("/api/entra/setup/verify")
+    def verify_entra_setup(
+        request: Request, authorization: str = Header(default="", max_length=256),
+    ) -> dict[str, bool]:
+        authorized_installer(request, authorization)
+        return {"authorized": True}
+
+    @app.post("/api/entra/setup/complete")
+    def complete_entra_setup(
+        body: EntraSetupBody, request: Request,
+        authorization: str = Header(default="", max_length=256),
+    ) -> dict[str, bool]:
+        previous = authorized_installer(request, authorization)
+        pending = previous[0]
+        if (
+            set(body.group_ids) != set(ENTRA_ROLES)
+            or len(set(body.group_ids.values())) != len(ENTRA_ROLES)
+        ):
+            raise HTTPException(status_code=422, detail="Expected a distinct group for each role")
+        write_entra_settings(previous, {
+            "status": "enabled", "tenant_id": entra_tenant, "origin": entra_origin,
+            "client_id": str(body.client_id), "generation": uuid.uuid4().hex,
+            "resource_key": pending["resource_key"],
+            "group_ids": {role: str(group) for role, group in body.group_ids.items()},
+            "cluster_permissions": [],
+        })
+        append_audit(
+            state_repository, request, "entra.enabled", str(body.client_id), config,
+            actor_id=pending["initiator_id"],
+        )
+        return {"enabled": True}
+
+    @app.put("/api/admin/entra/scopes")
+    def set_entra_scopes(body: EntraScopesBody, request: Request) -> dict[str, list[str]]:
+        actor = local_platform_admin(request)
+        previous = state_repository.get(ENTRA_KEY)
+        if not previous or previous[0]["status"] != "enabled":
+            raise HTTPException(status_code=409, detail="Entra is not configured")
+        known_ids = {
+            cluster["id"].casefold(): cluster["id"]
+            for cluster in monitoring_store.read_summary().get("clusters", [])
+        }
+        try:
+            scopes = sorted({known_ids[item.casefold()] for item in body.cluster_permissions})
+        except KeyError as error:
+            raise HTTPException(status_code=422, detail="Unknown cluster grant") from error
+        if sum(len(scope.encode("utf-16-le")) + 8 for scope in scopes) > 60_000:
+            raise HTTPException(status_code=422, detail="Entra cluster grant list is too large")
+        write_entra_settings(previous, {**previous[0], "cluster_permissions": scopes})
+        append_audit(state_repository, request, "entra.scopes_changed", actor["id"], config)
+        return {"cluster_permissions": scopes}
+
+    @app.delete("/api/admin/entra")
+    def disable_entra(request: Request) -> dict[str, bool]:
+        actor = local_platform_admin(request)
+        previous = state_repository.get(ENTRA_KEY)
+        write_entra_settings(previous, {
+            "status": "disabled",
+            "resource_key": previous[0].get("resource_key") if previous else None,
+        })
+        append_audit(state_repository, request, "entra.disabled", actor["id"], config)
+        return {"enabled": False}
+
+    @app.post("/api/auth/entra/start")
+    def begin_entra_login(request: Request, response: Response) -> dict[str, str]:
+        check_request_origin(request, config)
+        validate_csrf(request, request.headers.get("x-csrf-token"), config)
+        enforce_rate_limit(state_repository, "entra-login-ip", client_ip(request, config))
+        provider = active_entra()
+        if not provider:
+            raise HTTPException(status_code=404, detail="Entra login is not enabled")
+        state = secrets.token_urlsafe(32)
+        nonce = secrets.token_urlsafe(32)
+        if not state_repository.create(f"entra-login:{digest(state)}", {
+            "nonce": nonce, "generation": provider["generation"],
+            "expires_at": isoformat(utc_now() + timedelta(minutes=5)),
+        }):
+            raise HTTPException(status_code=503, detail="Unable to start Entra login")
+        response.set_cookie(
+            entra_login_cookie(config), state, secure=config.secure_cookies, httponly=True,
+            samesite="lax", path="/", max_age=300,
+        )
+        return {
+            "tenant_id": provider["tenant_id"], "client_id": provider["client_id"],
+            "redirect_uri": f"{provider['origin']}/entra/callback", "state": state, "nonce": nonce,
+        }
+
+    @app.post("/api/auth/entra/finish")
+    def finish_entra_login(body: EntraLoginBody, request: Request, response: Response) -> None:
+        check_request_origin(request, config)
+        validate_csrf(request, request.headers.get("x-csrf-token"), config)
+        enforce_rate_limit(state_repository, "entra-finish-ip", client_ip(request, config))
+        provider = active_entra()
+        cookie = request.cookies.get(entra_login_cookie(config), "")
+        key = f"entra-login:{digest(body.state)}"
+        challenge = state_repository.get(key) if cookie == body.state else None
+        if (
+            not provider or not challenge or challenge[0].get("consumed")
+            or challenge[0]["generation"] != provider["generation"]
+            or parse_datetime(challenge[0]["expires_at"]) <= utc_now()
+            or not state_repository.compare_and_swap(key, {"consumed": True}, challenge[1])
+        ):
+            raise HTTPException(status_code=401, detail="Entra sign-in expired. Start again.")
+        state_repository.delete(key)
+        try:
+            user, expires = validate_identity(
+                body.id_token, provider["tenant_id"], provider["client_id"], challenge[0]["nonce"],
+            )
+        except PermissionError as error:
+            raise HTTPException(
+                status_code=403, detail="No dashboard role assigned in Entra"
+            ) from error
+        except jwt.PyJWKClientConnectionError as error:
+            raise HTTPException(status_code=503, detail="Entra signing keys unavailable") from error
+        except (jwt.PyJWTError, ValueError) as error:
+            raise HTTPException(status_code=401, detail="Entra token validation failed") from error
+        previous_token = request.cookies.get(session_cookie_name(config))
+        if previous_token:
+            state_repository.delete(f"session:{digest(previous_token)}")
+        ttl = min(3600, expires - int(utc_now().timestamp()))
+        if ttl <= 0:
+            raise HTTPException(status_code=401, detail="Entra sign-in expired. Start again.")
+        establish_session(
+            state_repository, user, response, config, max_age=ttl,
+            session_data={"entra_user": user, "entra_generation": provider["generation"]},
+        )
+        response.delete_cookie(
+            entra_login_cookie(config), secure=config.secure_cookies, httponly=True, path="/",
+        )
+        append_audit(state_repository, request, "auth.entra_login_succeeded", user["id"], config)
 
     @app.post("/api/auth/logout")
     def logout(
@@ -665,6 +928,62 @@ def create_app(
             ):
                 return with_storage_metrics(with_live_cluster_status([item])[0])
         raise HTTPException(status_code=404, detail="Cluster not found")
+
+    @app.post("/api/cluster/refresh")
+    def refresh_cluster(
+        request: Request,
+        cluster_id: str = Query(min_length=1),
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, str]:
+        _, actor = authenticated(request, state_repository, config)
+        require_role(actor, "Operations Admin")
+        require_usable_account(actor)
+        validate_csrf(request, csrf_header, config)
+        if not can_access_cluster(actor, cluster_id):
+            raise HTTPException(status_code=404, detail="Cluster not found")
+        if monitoring_store.endpoint is None:
+            raise HTTPException(status_code=503, detail="Cluster refresh requires blob storage")
+
+        try:
+            with CollectorLease(monitoring_store) as lease:
+                summary = monitoring_store.read_summary()
+                cluster = next(
+                    (
+                        item for item in summary.get("clusters", [])
+                        if str(item.get("id", "")).casefold() == cluster_id.casefold()
+                    ),
+                    None,
+                )
+                if cluster is None:
+                    raise HTTPException(status_code=404, detail="Cluster not found")
+
+                resource_id = cluster["id"]
+                collected_at = isoformat(utc_now())
+                with cluster_arm_client() as client:
+                    updates = collect_cluster_updates(client, resource_id, collected_at)
+                cluster.update(updates)
+                summary["update_collection_failures"] = [
+                    failure for failure in summary.get("update_collection_failures", [])
+                    if failure.get("cluster_id", "").casefold() != resource_id.casefold()
+                ]
+                lease.ensure_owned()
+                monitoring_store.write_summary(summary)
+        except CollectorAlreadyRunning as error:
+            raise HTTPException(
+                status_code=409, detail="A collection or refresh is in progress. Try again shortly."
+            ) from error
+        except (AzureSdkError, OSError, RuntimeError, ValueError) as error:
+            code = update_collection_error_code(error)
+            logger.warning("Manual cluster refresh failed for %s: %s", cluster_id, code)
+            raise HTTPException(
+                status_code=502, detail=f"Cluster refresh failed ({code})."
+            ) from error
+
+        append_audit(
+            state_repository, request, "cluster.refreshed", resource_id, config,
+            actor_id=actor["id"],
+        )
+        return {"updates_collected_at": collected_at}
 
     @app.get("/api/history")
     def cluster_history(
@@ -1309,6 +1628,9 @@ def create_app(
             "generated_at": summary.get("generated_at"),
             "last_successful_collection": summary.get("last_successful_collection"),
             "update_collection_interval_hours": config.update_collection_interval_hours,
+            "manual_collection_available": (
+                user["role"] == "Platform Admin" and bool(config.collector_job_resource_id)
+            ),
             "collection_failures": [
                 failure
                 for failure in summary.get("collection_failures", [])
@@ -1321,6 +1643,35 @@ def create_app(
             ],
             "configured_subscriptions": len(config.subscriptions),
         }
+
+    @app.post("/api/admin/collector/start", status_code=202)
+    def start_collector(
+        request: Request,
+        csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
+    ) -> dict[str, Any]:
+        _, actor = authenticated(request, state_repository, config)
+        require_role(actor, "Platform Admin")
+        require_usable_account(actor)
+        validate_csrf(request, csrf_header, config)
+        if not config.collector_job_resource_id:
+            raise HTTPException(status_code=503, detail="Manual collection is not configured")
+        try:
+            starter = (
+                collector_job_start_client_factory()
+                if collector_job_start_client_factory is not None
+                else ContainerAppsJobStarter(config.collector_job_resource_id)
+            )
+            execution = starter.start()
+        except (AzureSdkError, ContainerAppsJobStartError, ValueError) as error:
+            logger.warning("Collector job start failed: %s", error)
+            raise HTTPException(
+                status_code=502, detail="Unable to start the collector job"
+            ) from error
+        append_audit(
+            state_repository, request, "collector.started", config.collector_job_resource_id,
+            config, actor_id=actor["id"],
+        )
+        return execution
 
     @app.get("/api/admin/application-update")
     def application_update(request: Request) -> dict[str, Any]:
@@ -1543,6 +1894,19 @@ def authenticate_store_request(
     if parse_datetime(session["expires_at"]) <= utc_now():
         repository.delete(session_key)
         raise HTTPException(status_code=401, detail="Session is invalid or expired")
+    if "entra_user" in session:
+        record = repository.get(ENTRA_KEY) if config.entra_tenant_id else None
+        origin = config.public_origin or config.entra_default_origin or ""
+        if (
+            not record or record[0].get("status") != "enabled"
+            or record[0]["generation"] != session.get("entra_generation")
+            or record[0]["tenant_id"] != str(uuid.UUID(config.entra_tenant_id or ""))
+            or record[0]["origin"] != https_origin(origin)
+        ):
+            repository.delete(session_key)
+            raise HTTPException(status_code=401, detail="Entra session is invalid or expired")
+        user = {**session["entra_user"], "cluster_permissions": record[0]["cluster_permissions"]}
+        return session, user
     user_record = repository.get(f"user:{session['user_id']}")
     if not user_record or not user_record[0].get("enabled", False):
         repository.delete(session_key)
@@ -1572,8 +1936,14 @@ def establish_session(
     user: dict[str, Any],
     response: Response,
     config: Settings,
+    *,
+    max_age: int = int(SESSION_TTL.total_seconds()),
+    session_data: dict[str, Any] | None = None,
 ) -> None:
     token, csrf_token, session = create_session(user["id"])
+    if session_data:
+        session.update(session_data)
+        session["expires_at"] = isoformat(utc_now() + timedelta(seconds=max_age))
     if not repository.create(f"session:{digest(token)}", session):
         raise HTTPException(status_code=503, detail="Unable to create session")
     response.set_cookie(
@@ -1583,7 +1953,7 @@ def establish_session(
         secure=config.secure_cookies,
         samesite="lax",
         path="/",
-        max_age=int(SESSION_TTL.total_seconds()),
+        max_age=max_age,
     )
     response.set_cookie(
         csrf_cookie_name(config),
@@ -1592,7 +1962,7 @@ def establish_session(
         secure=config.secure_cookies,
         samesite="lax",
         path="/",
-        max_age=int(SESSION_TTL.total_seconds()),
+        max_age=max_age,
     )
 
 
@@ -1728,6 +2098,8 @@ def public_user(user: dict[str, Any], include_email: bool = False) -> dict[str, 
     }
     if include_email:
         result["email"] = user["email"]
+    if "identity_provider" in user:
+        result["identity_provider"] = user["identity_provider"]
     return result
 
 
@@ -1847,6 +2219,10 @@ def session_cookie_name(config: Settings) -> str:
 
 def csrf_cookie_name(config: Settings) -> str:
     return "__Host-ops_csrf" if config.secure_cookies else "ops_csrf"
+
+
+def entra_login_cookie(config: Settings) -> str:
+    return "__Host-ops_entra" if config.secure_cookies else "ops_entra"
 
 
 app = create_app()

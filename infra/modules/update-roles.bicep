@@ -7,7 +7,7 @@ resource jobStartRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
   name: jobStartRoleId
   properties: {
     roleName: 'Azure Local Operations Monitor Job Starter'
-    description: 'Start the Azure Local Operations Monitor release updater job.'
+    description: 'Start assigned Azure Local Operations Monitor jobs.'
     type: 'CustomRole'
     permissions: [
       {

@@ -14,7 +14,7 @@ This release is an implementation foundation and has not undergone an independen
 - The first administrator is created exactly once using a deployment secret of at least 32 characters. The deployment script removes the bootstrap secret after the account is established.
 - Password-reset tokens are random, stored by digest, expire after 30 minutes, and are one-use. They are issued by Platform Admin and must be transferred through a verified secure channel; no email provider is configured.
 
-The authentication provider is replaceable through a Python protocol, but only local accounts are implemented. Entra integration must use validated Microsoft identity tokens and an explicit account-linking workflow; matching email addresses alone is not sufficient.
+Optional Microsoft Entra ID sign-in uses a single-tenant SPA registration with OIDC authorization code flow and PKCE. The backend validates the ID token signature, issuer, audience, tenant, lifetime and a browser-bound, single-use nonce. Entra identities use the tenant and object IDs, not email matching, and never link to local accounts. Entra sessions expire no later than the ID token or one hour; Entra role membership is reevaluated at the next sign-in, while cluster scope changes take effect on the next API request. Disabling Entra immediately invalidates all Entra sessions while leaving local accounts intact.
 
 ## Authorization
 
@@ -34,6 +34,7 @@ The authentication provider is replaceable through a Python protocol, but only l
 - Production uses `DefaultAzureCredential` with a user-assigned managed identity. Storage shared-key authentication is disabled, Blob containers are private, and the browser receives no Azure credential.
 - ACR admin credentials are disabled. The managed identity has ACR Pull, Blob Data Contributor, and Table Data Contributor only at required resource scopes; subscription Reader is separate.
 - The only deployment secret is the temporary bootstrap token. Do not use a long-lived Azure client secret. Add Key Vault/private networking if other persistent secrets are introduced.
+- Entra setup requires a local Platform Admin session and a one-time installer file with a 45-minute ticket stored server-side only as a digest. The installer performs directory writes using the installer's Azure CLI session; the dashboard identity has no directory write permissions. Delete installer files after completion.
 - Audit events contain action, subject/actor IDs, timestamp, and source IP. Restrict access to the audit table and define an organization-specific audit retention policy.
 - Insights snapshots include node names, VM-state totals, volume labels/paths, health counts, and capacity. Limit workspace and dashboard access to authorized operators and apply the organization's Log Analytics ingestion and retention policies.
 - Local-development SQLite is not a production persistence option for a scale-to-zero or multi-replica deployment.

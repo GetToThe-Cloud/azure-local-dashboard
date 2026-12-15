@@ -2,11 +2,12 @@
 
 A low-cost, read-only operations dashboard for Azure Local clusters. The repository contains a React/TypeScript dashboard, FastAPI service, Azure Resource Graph and Azure Monitor Metrics collector, Azure Table/Blob persistence, Container Apps infrastructure, and GitHub Actions workflows.
 
-> **Implementation status:** this is the 0.7.0 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
+> **Implementation status:** this is the 0.8.0 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
 
 ## What works today
 
 - Local accounts with Argon2id password hashes, eight-hour HTTP-only sessions, CSRF tokens, IP request limiting, account lockout, administrator-issued one-time password-reset tokens, and audit records.
+- Optional Microsoft Entra ID sign-in with a setup wizard, Entra role groups, and local administrator recovery. See [Entra setup](DEPLOYMENT.md#optional-microsoft-entra-id-sign-in).
 - Four roles and case-insensitive ARM cluster-resource-ID grants enforced in the API, including dashboard aggregates and historical queries.
 - Atomic one-time administrator bootstrap. Azure Table Storage uses ETag conditional updates and an entity-group transaction for the bootstrap marker and initial account.
 - Azure Resource Graph discovery of `Microsoft.AzureStackHCI/clusters` in configured subscriptions.
@@ -55,7 +56,6 @@ These features are **not implemented yet** and must not be interpreted as collec
 - Subscription/workspace/cluster selection, collection-interval settings, and historical backfill. Log Analytics workspace IDs and subscription IDs must currently be provided during deployment; the app does not enable Insights, install agents, or create DCRs.
 - Full cluster-configuration screens. User management and audit screens are Platform Admin-only; collector status and storage-threshold settings are available to Operations Admin. Backend authorization remains the enforcement boundary.
 - Password-reset email delivery. A Platform Admin issues a short-lived reset token and must share it through a verified secure channel.
-- Microsoft Entra ID authentication/account linking. A provider interface is present, but only local password authentication is implemented.
 - Private endpoints/VNet integration, Key Vault integration, rollback beyond the updater's best-effort restoration of previous container templates, and real-Azure integration tests.
 
 The Azure Local metrics integration is deliberately capability-driven: it intersects the official documented metric catalog with each resource's live metric definitions and keeps dimension-specific time series separate. Insights snapshots and the event-history API are optional and require configured, accessible Log Analytics workspaces. Event queries use exact cluster ARM resource IDs and enforce cluster permissions in the backend; results follow the workspace's retention and ingestion delay. Update visibility uses read-only Azure Local ARM update-summary, update-package, and update-run APIs; the app never invokes update scans or execution. Without recent Insights data, health remains `unknown`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the sources and remaining gaps.

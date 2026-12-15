@@ -24,7 +24,7 @@ class ContainerAppsJobStarter:
             or parts[5].casefold() != "microsoft.app"
             or parts[6].casefold() != "jobs"
         ):
-            raise ValueError("Update job resource ID must identify a Microsoft.App/jobs resource")
+            raise ValueError("Job resource ID must identify a Microsoft.App/jobs resource")
         self._resource_id = "/" + "/".join(parts)
         self._credential = DefaultAzureCredential(exclude_interactive_browser_credential=True)
 

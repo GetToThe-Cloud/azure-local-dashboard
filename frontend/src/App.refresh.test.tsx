@@ -42,7 +42,7 @@ describe('collector refresh', () => {
       active_warnings: null,
       updates_available: null,
       average_uptime_seconds: null,
-      clusters: [],
+      clusters: [cluster],
     })
     const cluster = {
       id: 'cluster-a', name: 'Cluster A', subscription_id: null, resource_group: null,
@@ -131,6 +131,7 @@ describe('collector refresh', () => {
     await advance(500)
     expect(screen.getByRole('heading', { name: 'Overview' })).toBeInTheDocument()
     expect(screen.getByLabelText('Fleet KPIs').querySelector('.kpi-card')).toHaveTextContent('Clusters1')
+    expect(screen.getByText('Avg. uptime 1h')).toBeInTheDocument()
     const dashboardCalls = calls('/api/dashboard').length
     const eventsCalls = calls('/api/events').length
     const storageCalls = calls('/api/storage/history').length
@@ -198,6 +199,7 @@ describe('collector refresh', () => {
     await advance(500)
     const latestMetricPanel = screen.getByText('Latest metric readings (snapshot only)').closest('details')
     expect(latestMetricPanel).not.toHaveAttribute('open')
+    expect(screen.getByText('Average node uptime').closest('article')).toHaveTextContent('1h')
 
     await act(async () => {
       window.history.pushState(null, '', '/clusters/cluster-a?tab=nodes&range=custom&start=2026-12-01&end=2026-12-02')

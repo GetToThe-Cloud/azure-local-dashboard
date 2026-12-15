@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+import ast
+from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
+from app.entra import ENTRA_KEY, ENTRA_ROLES, validate_identity
 from app.main import create_app
-from app.updates import ARM_BASE_URL, CLUSTER_API_VERSION
+from app.security import utc_now
+from app.updates import ARM_BASE_URL, CLUSTER_API_VERSION, UPDATE_API_VERSION
 
 
 def csrf(client: TestClient) -> str:
@@ -208,6 +218,179 @@ def test_dashboard_reads_live_connectivity_separately_from_insights_health(
     assert cluster["live_status_collection_status"] == "available"
     assert arm_client.urls == [cluster_url]
     assert arm_client.closed
+
+
+def test_platform_admin_starts_collector_with_csrf(client: TestClient) -> None:
+    starts: list[str] = []
+
+    def start() -> dict[str, str]:
+        starts.append("run")
+        return {"execution_name": "collector-run"}
+
+    settings = replace(client.app.state.settings, collector_job_resource_id="/collector-job")
+    app = create_app(
+        settings,
+        client.app.state.repository,
+        client.app.state.monitoring_store,
+        collector_job_start_client_factory=lambda: SimpleNamespace(start=start),
+    )
+    with TestClient(app) as configured_client:
+        bootstrap_admin(configured_client)
+        assert configured_client.get("/api/admin/collector").json()["manual_collection_available"]
+        endpoint = "/api/admin/collector/start"
+        assert configured_client.post(endpoint).status_code == 403
+        assert starts == []
+        response = configured_client.post(
+            endpoint, headers={"X-CSRF-Token": configured_client.cookies["ops_csrf"]}
+        )
+        assert response.status_code == 202
+        assert response.json() == {"execution_name": "collector-run"}
+        assert starts == ["run"]
+
+
+def test_entra_setup_login_and_disable(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant_id, client_id = str(uuid4()), str(uuid4())
+    origin = "https://dashboard.example.test"
+    settings = replace(
+        client.app.state.settings, public_origin=origin, entra_tenant_id=tenant_id,
+    )
+    repository = client.app.state.repository
+    store = client.app.state.monitoring_store
+    store.summary["clusters"] = [{"id": "cluster-a"}]
+    app = create_app(settings, repository, store)
+    keys = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr("app.entra.signing_keys", lambda _: SimpleNamespace(
+        get_signing_key_from_jwt=lambda _: SimpleNamespace(key=keys.public_key()),
+    ))
+    groups = {role: str(uuid4()) for role in ENTRA_ROLES}
+    complete = {"client_id": client_id, "group_ids": groups}
+    with TestClient(app, base_url=origin) as admin, TestClient(app, base_url=origin) as external:
+        bootstrap_admin(admin)
+        admin_headers = {"X-CSRF-Token": admin.cookies["ops_csrf"]}
+        assert admin.post("/api/admin/entra/installer").status_code == 403
+        installer = admin.post("/api/admin/entra/installer", headers=admin_headers)
+        assert installer.status_code == 200
+        installer_config = ast.literal_eval(ast.parse(installer.text).body[-1].value.args[0])
+        token = installer_config["ticket"]
+        assert token not in str(repository.get(ENTRA_KEY))
+        assert external.post("/api/entra/setup/complete", json=complete).status_code == 403
+        installer_headers = {"Authorization": f"Bearer {token}"}
+        assert external.post(
+            "/api/entra/setup/verify", headers=installer_headers,
+        ).status_code == 200
+        for expected_status in (200, 403):
+            assert external.post(
+                "/api/entra/setup/complete", json=complete, headers=installer_headers,
+            ).status_code == expected_status
+        assert external.get("/api/auth/status").json()["entra_available"]
+
+        headers = {"X-CSRF-Token": csrf(external)}
+        challenge = external.post("/api/auth/entra/start", headers=headers).json()
+        now = int(utc_now().timestamp())
+        claims = {
+            "iss": f"https://login.microsoftonline.com/{tenant_id}/v2.0",
+            "aud": client_id, "exp": now + 3600, "iat": now, "nbf": now,
+            "tid": tenant_id, "oid": str(uuid4()), "ver": "2.0", "nonce": challenge["nonce"],
+            "roles": ["Viewer", "OperationsAdmin"], "name": "Entra operator",
+        }
+        token = jwt.encode(claims, keys, algorithm="RS256")
+        for invalid in (
+            {"aud": str(uuid4())}, {"iss": "https://example.test"}, {"tid": str(uuid4())},
+            {"nonce": "different"}, {"exp": now - 1},
+        ):
+            with pytest.raises((jwt.PyJWTError, ValueError)):
+                validate_identity(
+                    jwt.encode({**claims, **invalid}, keys, algorithm="RS256"),
+                    tenant_id, client_id, challenge["nonce"],
+                )
+        with pytest.raises(PermissionError):
+            validate_identity(
+                jwt.encode({**claims, "roles": ["Unrecognized"]}, keys, algorithm="RS256"),
+                tenant_id, client_id, challenge["nonce"],
+            )
+        callback = {"state": challenge["state"], "id_token": token}
+        assert external.post(
+            "/api/auth/entra/finish", json=callback, headers=headers,
+        ).status_code == 200
+        session = external.get("/api/auth/session").json()
+        assert session["user"]["role"] == "Operations Admin"
+        assert session["user"]["cluster_permissions"] == []
+        assert admin.put(
+            "/api/admin/entra/scopes", headers=admin_headers,
+            json={"cluster_permissions": ["CLUSTER-A"]},
+        ).status_code == 200
+        assert external.get("/api/auth/session").json()["user"]["cluster_permissions"] == [
+            "cluster-a"
+        ]
+        assert external.post(
+            "/api/auth/entra/finish", json=callback,
+            headers={"X-CSRF-Token": external.cookies["ops_csrf"]},
+        ).status_code == 401
+        assert admin.delete("/api/admin/entra", headers=admin_headers).status_code == 200
+        assert external.get("/api/auth/session").status_code == 401
+        assert admin.get("/api/auth/session").status_code == 200
+
+
+def test_cluster_refresh_only_replaces_selected_update_data(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cluster_id = (
+        "/subscriptions/00000000-0000-0000-0000-000000000001/"
+        "resourceGroups/rg/providers/Microsoft.AzureStackHCI/clusters/cluster-a"
+    )
+    store = client.app.state.monitoring_store
+    store.endpoint = "https://example.test"
+    collection_time = "2026-12-10T12:00:00Z"
+    untouched = {"id": "cluster-b", "current_version": "1.0"}
+    store.summary.update(
+        generated_at=collection_time,
+        last_successful_collection=collection_time,
+        clusters=[
+            {"id": cluster_id, "current_version": "1.0", "last_collected_at": collection_time},
+            untouched,
+        ],
+    )
+    writes: list[dict[str, Any]] = []
+    store.read_summary = lambda: deepcopy(store.summary)
+    store.write_summary = writes.append
+    monkeypatch.setattr(
+        "app.main.CollectorLease",
+        lambda _: nullcontext(SimpleNamespace(ensure_owned=lambda: None)),
+    )
+    base_url = f"{ARM_BASE_URL}{cluster_id}"
+    calls: list[str] = []
+
+    def get_json(url: str) -> dict[str, Any]:
+        calls.append(url)
+        if "/updateSummaries/" in url:
+            return {"properties": {"currentVersion": "2.0"}}
+        return {"value": []}
+
+    client.app.state.arm_json_client_factory = lambda: SimpleNamespace(
+        get_json=get_json, close=lambda: None
+    )
+    bootstrap_admin(client)
+    headers = {"X-CSRF-Token": client.cookies["ops_csrf"]}
+    endpoint = "/api/cluster/refresh"
+    missing = client.post(endpoint, params={"cluster_id": "missing"}, headers=headers)
+    assert missing.status_code == 404
+    assert calls == []
+    response = client.post(endpoint, params={"cluster_id": cluster_id}, headers=headers)
+    assert response.status_code == 200
+    assert calls == [
+        f"{base_url}/updateSummaries/default?api-version={UPDATE_API_VERSION}",
+        f"{base_url}/updates?api-version={UPDATE_API_VERSION}",
+    ]
+    assert len(writes) == 1
+    snapshot = writes[0]
+    assert snapshot["generated_at"] == snapshot["last_successful_collection"] == collection_time
+    updated, other = snapshot["clusters"]
+    assert updated["current_version"] == "2.0"
+    assert updated["updates_collected_at"] == response.json()["updates_collected_at"]
+    assert updated["last_collected_at"] == collection_time
+    assert other == untouched
 
 
 def test_dashboard_uses_api_metrics_and_marks_clusters_stale_after_two_intervals(

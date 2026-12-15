@@ -16,7 +16,7 @@ param environmentName string = '${appName}-env'
 param applicationImage string = ''
 
 @description('Image version and commit metadata.')
-param appVersion string = '0.7.0'
+param appVersion string = '0.8.0'
 param gitSha string = 'unknown'
 param buildTimestamp string = 'unknown'
 
@@ -128,6 +128,18 @@ var baseEnv = [
   }
 ]
 var appEnv = concat(baseEnv, [
+  {
+    name: 'ENTRA_TENANT_ID'
+    value: tenant().tenantId
+  }
+  {
+    name: 'ENTRA_DEFAULT_ORIGIN'
+    value: 'https://${appName}.${managedEnvironment.properties.defaultDomain}'
+  }
+  {
+    name: 'CONTAINER_APPS_COLLECTOR_JOB_RESOURCE_ID'
+    value: empty(applicationImage) ? '' : resourceId('Microsoft.App/jobs', collectorJobName)
+  }
   {
     name: 'CONTAINER_APPS_UPDATE_JOB_RESOURCE_ID'
     value: empty(applicationImage) ? '' : resourceId('Microsoft.App/jobs', updateJobName)
@@ -325,6 +337,19 @@ resource tableDataRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 resource updateJobStartRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(applicationImage)) {
   name: guid(updateJob.id, appIdentity.id, jobStartRoleDefinitionId)
   scope: updateJob
+  properties: {
+    principalId: appIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: jobStartRoleDefinitionId
+  }
+  dependsOn: [
+    updateRoles
+  ]
+}
+
+resource collectorJobStartRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(applicationImage)) {
+  name: guid(collectorJob.id, appIdentity.id, jobStartRoleDefinitionId)
+  scope: collectorJob
   properties: {
     principalId: appIdentity.properties.principalId
     principalType: 'ServicePrincipal'
