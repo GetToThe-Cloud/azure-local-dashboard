@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import json
 import logging
 import secrets
 import time
@@ -10,21 +11,27 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import jwt
 from azure.core.exceptions import AzureError as AzureSdkError
 from azure.identity import DefaultAzureCredential
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Scope
 
 from app.alerts import AlertCondition, AlertSeverity, query_cluster_alerts
 from app.collector import CollectorAlreadyRunning, CollectorLease
 from app.container_apps import ContainerAppsJobStarter, ContainerAppsJobStartError
-from app.entra import ENTRA_HOST, ENTRA_KEY, ENTRA_ROLES, https_origin, validate_identity
+from app.entra import (
+    ENTRA_HOST,
+    ENTRA_KEY,
+    ENTRA_ROLES,
+    configured_https_origin,
+    validate_identity,
+)
 from app.events import (
     EventQueryError,
     normalize_event,
@@ -32,6 +39,14 @@ from app.events import (
     query_health_events,
 )
 from app.monitoring import BlobMonitoringStore, HistoryUnavailable, build_storage_history
+from app.operational_analysis import (
+    ANALYSIS_WINDOW,
+    NODE_METRICS,
+    VM_RANK_METRICS,
+    active_node_capacities,
+    estimate_node_failure,
+    rank_vm_resources,
+)
 from app.release_updates import (
     UPDATE_EXECUTION_KEY,
     application_update_status,
@@ -68,6 +83,7 @@ from app.updates import (
     update_collection_error_code,
     update_collection_failure_status,
 )
+from app.vm_inventory_history import VM_HISTORY_RETENTION
 
 logger = logging.getLogger(__name__)
 ROLES = {"Platform Admin", "Operations Admin", "Operator", "Viewer"}
@@ -165,6 +181,23 @@ class EntraLoginBody(StrictModel):
     id_token: str = Field(min_length=1, max_length=16384)
 
 
+DashboardViewKey = Literal[
+    "subscription", "resource_group", "health", "search", "range", "start", "end"
+]
+FavoriteClusterId = Annotated[str, StringConstraints(min_length=1, max_length=1024)]
+
+
+class SavedDashboardView(StrictModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+    params: dict[DashboardViewKey, Annotated[str, StringConstraints(max_length=256)]]
+
+
+class DashboardPreferencesBody(StrictModel):
+    revision: uuid.UUID | None = None
+    favorite_cluster_ids: list[FavoriteClusterId] = Field(max_length=12)
+    views: list[SavedDashboardView] = Field(max_length=12)
+
+
 def create_app(
     settings: Settings | None = None,
     repository: StateRepository | None = None,
@@ -199,20 +232,25 @@ def create_app(
     app.state.arm_json_client_factory = arm_json_client_factory
     app.state.job_start_client_factory = job_start_client_factory
     entra_origin = (
-        https_origin(config.public_origin or config.entra_default_origin or "")
+        configured_https_origin(config.public_origin or config.entra_default_origin)
         if config.entra_tenant_id
         else None
     )
     entra_tenant = str(uuid.UUID(config.entra_tenant_id)) if config.entra_tenant_id else None
+    if entra_tenant and not entra_origin:
+        logger.warning("Entra sign-in is unavailable: a canonical HTTPS origin is required")
+
+    def entra_matches_deployment(record: dict[str, Any]) -> bool:
+        return bool(
+            entra_tenant and entra_origin
+            and record.get("tenant_id") == entra_tenant and record.get("origin") == entra_origin
+        )
 
     def active_entra() -> dict[str, Any] | None:
-        record = state_repository.get(ENTRA_KEY) if entra_tenant else None
-        if not record or record[0].get("status") != "enabled":
-            return None
-        provider = record[0]
-        if provider["tenant_id"] != entra_tenant or provider["origin"] != entra_origin:
-            return None
-        return provider
+        saved = state_repository.get(ENTRA_KEY) if entra_tenant and entra_origin else None
+        if saved and saved[0].get("status") == "enabled" and entra_matches_deployment(saved[0]):
+            return saved[0]
+        return None
 
     def local_platform_admin(request: Request) -> dict[str, Any]:
         session, actor = authenticated(request, state_repository, config)
@@ -503,14 +541,88 @@ def create_app(
             "expires_at": session["expires_at"],
         }
 
+    def accessible_favorites(user: dict[str, Any], ids: list[str]) -> list[dict[str, str]]:
+        if not ids:
+            return []
+        clusters = {
+            cluster["id"].casefold(): {"id": cluster["id"], "name": cluster["name"]}
+            for cluster in monitoring_store.read_summary().get("clusters", [])
+            if can_access_cluster(user, cluster["id"])
+        }
+        keys = dict.fromkeys(id_.casefold() for id_ in ids)
+        return [clusters[item] for item in keys if item in clusters]
+
+    @app.get("/api/preferences")
+    def get_dashboard_preferences(request: Request) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_usable_account(user)
+        saved = state_repository.get(f"preferences:{user['id']}")
+        state = saved[0] if saved else {}
+        return {
+            "revision": state.get("revision"),
+            "favorites": accessible_favorites(user, state.get("favorite_cluster_ids", [])),
+            "views": state.get("views", []),
+        }
+
+    @app.put("/api/preferences")
+    def save_dashboard_preferences(
+        body: DashboardPreferencesBody, request: Request,
+    ) -> dict[str, Any]:
+        _, user = authenticated(request, state_repository, config)
+        require_usable_account(user)
+        key = f"preferences:{user['id']}"
+        previous = state_repository.get(key)
+        revision = str(body.revision) if body.revision else None
+        conflict = "Preferences changed. Reload and try again."
+        if revision != (previous[0]["revision"] if previous else None):
+            raise HTTPException(status_code=409, detail=conflict)
+        favorites = accessible_favorites(user, body.favorite_cluster_ids)
+        if len(favorites) != len({id_.casefold() for id_ in body.favorite_cluster_ids}):
+            raise HTTPException(status_code=422, detail="A favorite cluster is no longer available")
+        if len({view.name.casefold() for view in body.views}) != len(body.views):
+            raise HTTPException(status_code=422, detail="Saved view names must be unique")
+        updated = {
+            "revision": str(uuid.uuid4()),
+            "favorite_cluster_ids": [cluster["id"] for cluster in favorites],
+            "views": [view.model_dump() for view in body.views],
+        }
+        if len(json.dumps(updated, separators=(",", ":")).encode("utf-16-le")) > 60_000:
+            raise HTTPException(status_code=422, detail="Dashboard preferences are too large")
+        saved = (
+            state_repository.compare_and_swap(key, updated, previous[1])
+            if previous else state_repository.create(key, updated)
+        )
+        if not saved:
+            raise HTTPException(status_code=409, detail=conflict)
+        return {"revision": updated["revision"], "favorites": favorites, "views": updated["views"]}
+
     @app.get("/api/admin/entra")
     def entra_settings(request: Request) -> dict[str, Any]:
         local_platform_admin(request)
-        provider = active_entra()
+        saved = state_repository.get(ENTRA_KEY) if entra_tenant and entra_origin else None
+        record = saved[0] if saved else {}
+        provider = None
+        expires_at = None
+        if not entra_tenant or not entra_origin:
+            status = "unavailable"
+        elif record.get("status") == "enabled":
+            if entra_matches_deployment(record):
+                status = "enabled"
+                provider = record
+            else:
+                status = "configuration_changed"
+        elif record.get("status") == "pending" and entra_matches_deployment(record):
+            expires_at = record["expires_at"]
+            status = "awaiting_installer" if parse_datetime(expires_at) > utc_now() else "expired"
+        else:
+            status = "not_configured"
         return {
             "available": bool(entra_origin and entra_tenant),
             "enabled": provider is not None,
             "tenant_id": entra_tenant,
+            "setup_status": status,
+            "setup_origin": entra_origin,
+            "installer_expires_at": expires_at,
             "group_ids": provider["group_ids"] if provider else {},
             "cluster_permissions": provider["cluster_permissions"] if provider else [],
         }
@@ -917,17 +1029,87 @@ def create_app(
             "clusters": clusters,
         }
 
-    @app.get("/api/cluster")
-    def cluster_details(request: Request, cluster_id: str = Query(min_length=1)) -> dict[str, Any]:
+    def authorized_cluster(request: Request, cluster_id: str) -> dict[str, Any]:
         _, user = authenticated(request, state_repository, config)
         require_usable_account(user)
+        if not can_access_cluster(user, cluster_id):
+            raise HTTPException(status_code=404, detail="Cluster not found")
         summary = monitoring_store.read_summary()
         for item in summary.get("clusters", []):
-            if str(item.get("id", "")).casefold() == cluster_id.casefold() and can_access_cluster(
-                user, cluster_id
-            ):
-                return with_storage_metrics(with_live_cluster_status([item])[0])
+            if str(item.get("id", "")).casefold() == cluster_id.casefold():
+                return item
         raise HTTPException(status_code=404, detail="Cluster not found")
+
+    @app.get("/api/cluster")
+    def cluster_details(request: Request, cluster_id: str = Query(min_length=1)) -> dict[str, Any]:
+        cluster = authorized_cluster(request, cluster_id)
+        return with_storage_metrics(with_live_cluster_status([cluster])[0])
+
+    @app.get("/api/cluster/vm-changes")
+    def vm_inventory_changes(
+        request: Request,
+        cluster_id: str = Query(min_length=1),
+        days: Literal["1", "30"] = "1",
+    ) -> dict[str, Any]:
+        cluster = authorized_cluster(request, cluster_id)
+        try:
+            history = monitoring_store.read_vm_inventory_history(cluster["id"])
+        except (AzureSdkError, HistoryUnavailable, OSError, ValueError) as error:
+            logger.warning("VM inventory history unavailable: %s", error.__class__.__name__)
+            raise HTTPException(
+                status_code=503, detail="VM inventory history is unavailable",
+            ) from error
+        now = utc_now()
+        cutoff = now - min(timedelta(days=int(days)), VM_HISTORY_RETENTION)
+        changes = [
+            change for change in reversed(history["changes"])
+            if parse_datetime(change["observed_at"]) >= cutoff
+        ] if history else []
+        checked_at = cluster.get("vm_inventory_checked_at")
+        stale_after = timedelta(minutes=2 * config.collector_interval_minutes)
+        return {
+            "started_at": history["started_at"] if history else None,
+            "checked_at": checked_at,
+            "stale": cluster.get("vm_inventory_status") != "available"
+            or cluster.get("vm_history_status") == "collection_failed"
+            or not checked_at or now - parse_datetime(checked_at) > stale_after,
+            "changes": changes[:100],
+            "truncated": len(changes) > 100,
+        }
+
+    def analysis_history(
+        cluster_id: str, end: datetime, metric_names: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        try:
+            return monitoring_store.query_history(
+                cluster_id, end - ANALYSIS_WINDOW, end, metric_names,
+            )
+        except (AzureSdkError, HistoryUnavailable, OSError, ValueError) as error:
+            logger.warning("Cluster analysis history unavailable: %s", error.__class__.__name__)
+            raise HTTPException(status_code=503, detail="Metric history is unavailable") from error
+
+    @app.get("/api/cluster/vm-top")
+    def vm_top_consumers(request: Request, cluster_id: str = Query(min_length=1)) -> dict[str, Any]:
+        cluster = authorized_cluster(request, cluster_id)
+        end = utc_now()
+        machines = cluster.get("virtual_machines") or []
+        rows = analysis_history(cluster["id"], end, tuple(VM_RANK_METRICS)) if machines else []
+        return {
+            "inventory_status": cluster.get("vm_inventory_status", "unavailable"),
+            "start": end - ANALYSIS_WINDOW,
+            "end": end,
+            **rank_vm_resources(machines, rows),
+        }
+
+    @app.get("/api/cluster/node-failure")
+    def node_failure_scenarios(
+        request: Request, cluster_id: str = Query(min_length=1),
+    ) -> dict[str, Any]:
+        cluster = authorized_cluster(request, cluster_id)
+        now = utc_now()
+        capacities = active_node_capacities(cluster, now)
+        rows = analysis_history(cluster["id"], now, tuple(NODE_METRICS)) if capacities else []
+        return estimate_node_failure(capacities, rows, now, config.collector_interval_minutes)
 
     @app.post("/api/cluster/refresh")
     def refresh_cluster(
@@ -1901,7 +2083,7 @@ def authenticate_store_request(
             not record or record[0].get("status") != "enabled"
             or record[0]["generation"] != session.get("entra_generation")
             or record[0]["tenant_id"] != str(uuid.UUID(config.entra_tenant_id or ""))
-            or record[0]["origin"] != https_origin(origin)
+            or record[0]["origin"] != configured_https_origin(origin)
         ):
             repository.delete(session_key)
             raise HTTPException(status_code=401, detail="Entra session is invalid or expired")
