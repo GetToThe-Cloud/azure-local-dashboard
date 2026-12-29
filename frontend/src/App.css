@@ -353,6 +353,17 @@ h1 { margin: 0; color: var(--text); font-size: clamp(25px, 2.5vw, 32px); font-we
 .detail-card p { min-height: 25px; margin: 4px 0 0; color: var(--muted); font-size: 8px; line-height: 1.5; }
 .detail-panel { margin-block-end: 11px; }
 .detail-panel > .data-freshness { margin-block-start: 8px; border-block-start: 1px solid var(--line); }
+.preference-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
+.preference-columns h3 { font-size: 11px; margin-block-end: 6px; }
+.preference-columns p, .analysis-panel > p, .analysis-panel > small { color: var(--muted); font-size: 10px; }
+.preference-list { list-style: none; margin: 7px 0 0; padding: 0; }
+.preference-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 7px; margin-block-end: 5px; }
+.detail-actions.preference-form { justify-content: flex-start; }
+.preference-form input, .analysis-panel select { padding: 6px; color: var(--text); background: var(--card2); border: 1px solid var(--line); border-radius: 6px; }
+.analysis-table-wrap { overflow-x: auto; margin: 8px 0; }
+.analysis-table { width: 100%; border-collapse: collapse; text-align: start; font-size: 11px; }
+.analysis-table th, .analysis-table td { padding: 6px; text-align: start; border-block-end: 1px solid var(--line); }
+.analysis-table th[scope="row"] { font-weight: 500; }
 .wide-panel { grid-column: 1 / -1; }
 .application-update-panel .panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-block-end: 12px; }
 .application-update-panel .panel-heading h2 { margin: 0; font-size: 13px; }
