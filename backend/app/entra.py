@@ -27,12 +27,20 @@ def https_origin(value: str) -> str:
         or not parts.hostname
         or parts.username is not None
         or parts.password is not None
+        or parts.port == 0
         or parts.path not in ("", "/")
         or parts.query
         or parts.fragment
     ):
         raise ValueError("Entra requires a configured HTTPS dashboard origin")
     return f"https://{parts.netloc}"
+
+
+def configured_https_origin(value: str | None) -> str | None:
+    try:
+        return https_origin(value or "")
+    except ValueError:
+        return None
 
 
 @lru_cache(maxsize=8)

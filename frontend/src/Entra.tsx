@@ -24,6 +24,9 @@ type EntraSettings = {
   available: boolean
   enabled: boolean
   tenant_id: string | null
+  setup_status: 'unavailable' | 'not_configured' | 'awaiting_installer' | 'expired' | 'configuration_changed' | 'enabled'
+  setup_origin: string | null
+  installer_expires_at: string | null
   group_ids: Record<string, string>
   cluster_permissions: string[]
 }
@@ -133,12 +136,12 @@ export function EntraCallback() {
 }
 
 export function EntraSettingsPage({ clusters }: { clusters: { id: string; name: string }[] }) {
-  const [downloaded, setDownloaded] = useState(false)
+  const [starting, setStarting] = useState(false)
   const [selection, setSelection] = useState<string[] | null>(null)
   const settings = useQuery({
     queryKey: ['entra-settings'],
     queryFn: () => api<EntraSettings>('/api/admin/entra'),
-    refetchInterval: downloaded ? 5000 : false,
+    refetchInterval: (query) => query.state.data?.setup_status === 'awaiting_installer' ? 5000 : false,
   })
   const mutation = useMutation({
     mutationFn: async (operation: 'download' | 'disable' | 'save') => {
@@ -148,12 +151,13 @@ export function EntraSettingsPage({ clusters }: { clusters: { id: string; name: 
         const link = document.createElement('a')
         link.href = url
         link.download = 'localops-entra-setup.py'
+        document.body.append(link)
         link.click()
-        URL.revokeObjectURL(url)
-        setDownloaded(true)
+        link.remove()
+        window.setTimeout(() => URL.revokeObjectURL(url), 0)
       } else if (operation === 'disable') {
         await api('/api/admin/entra', { method: 'DELETE' })
-        setDownloaded(false)
+        setStarting(false)
       } else {
         await api('/api/admin/entra/scopes', {
           method: 'PUT',
@@ -166,20 +170,59 @@ export function EntraSettingsPage({ clusters }: { clusters: { id: string; name: 
   })
   const provider = settings.data
   const granted = selection ?? provider?.cluster_permissions ?? []
+  const pending = provider?.setup_status === 'awaiting_installer'
+  const expired = provider?.setup_status === 'expired'
+  const setupOrigin = provider?.setup_origin ? new URL(provider.setup_origin).origin : null
+  const needsCanonicalUrl = setupOrigin && setupOrigin !== window.location.origin
   return (
     <section className="page-section">
       <div className="page-heading"><div><div className="eyebrow">ADMINISTRATION</div><h1>Microsoft Entra ID</h1></div></div>
       {(settings.error || mutation.error) && <p role="alert">{(settings.error ?? mutation.error)?.message}</p>}
       {settings.isPending && <p role="status">Loading identity provider settings…</p>}
-      {provider && !provider.available && <p>Entra setup requires the Azure deployment with an HTTPS dashboard origin.</p>}
-      {provider?.available && !provider.enabled && (
+      {settings.isError && <button className="button button-secondary" onClick={() => void settings.refetch()}>Retry</button>}
+      {provider && !provider.available && (
         <div className="detail-panel">
-          <h2>Set up Entra sign-in</h2>
-          <p>Download the one-time installer and run it using an authorized account in Azure Cloud Shell (Bash) or a local shell with Python and Azure CLI. It creates the registration, enterprise application and four role groups, and adds the installer to Platform Admin.</p>
-          <button className="button button-primary" disabled={mutation.isPending} onClick={() => mutation.mutate('download')}>
-            Download installer
-          </button>
-          {downloaded && <p role="status">Run <code>python3 localops-entra-setup.py</code> within 45 minutes. Treat the file as a secret and delete it after use. This page checks for completion automatically.</p>}
+          <h2>Configuration unavailable</h2>
+          <p>{provider.tenant_id
+            ? 'Configure the dashboard’s canonical HTTPS URL using the publicOrigin deployment parameter, then reopen this page at that URL.'
+            : 'This deployment does not provide the Microsoft Entra tenant. Redeploy the current Azure template to the existing resource group with the same settings. Updating only the dashboard image does not add the tenant setting.'}</p>
+          <p>Local sign-in stays available. No changes have been made to Microsoft Entra.</p>
+          <a className="button button-secondary" href="/docs/deployment">Open deployment guide</a>
+        </div>
+      )}
+      {provider?.setup_status === 'configuration_changed' && (
+        <div className="detail-panel">
+          <h2>Previous setup does not match this deployment</h2>
+          <p>Restore the original tenant and dashboard URL to keep the previous settings, or reset the dashboard configuration to set up Entra here. Resetting does not delete anything in Microsoft Entra.</p>
+          <button className="button button-secondary" disabled={mutation.isPending} onClick={() => mutation.mutate('disable')}>Reset previous setup</button>
+        </div>
+      )}
+      {provider?.available && !provider.enabled && provider.setup_status !== 'configuration_changed' && (
+        <div className="detail-panel">
+          <h2>{pending ? 'Waiting for the installer' : 'Microsoft Entra sign-in is not configured'}</h2>
+          <p>Let users sign in with a work account and use Entra groups to assign dashboard roles. Local sign-in stays available.</p>
+          {needsCanonicalUrl ? (
+            <p>Complete setup at the configured HTTPS address: <a href={`${setupOrigin}/admin/entra`}>{setupOrigin}</a>.</p>
+          ) : starting || pending || expired ? (
+            <>
+              <ol>
+                <li>Download the one-time installer for this dashboard.</li>
+                <li>Upload it to Azure Cloud Shell (Bash), or use a local shell with Python and Azure CLI. Sign in with an account authorized to create the app registration, enterprise application and role groups in the deployment tenant.</li>
+                <li>Run <code>python3 localops-entra-setup.py</code> and return here. Setup turns on Entra sign-in only after the installer succeeds.</li>
+              </ol>
+              <p>Treat the file as a temporary secret. It expires after 45 minutes; delete it after use.</p>
+              {pending && <p role="status">This page checks automatically. The current installer expires at {provider.installer_expires_at ? new Date(provider.installer_expires_at).toLocaleString() : 'an unavailable time'}. Downloading a new installer invalidates the previous one.</p>}
+              {expired && <p role="status">The previous installer expired. Download a new one before continuing.</p>}
+              <div className="detail-actions">
+                <button className="button button-primary" disabled={mutation.isPending} onClick={() => mutation.mutate('download')}>
+                  {mutation.isPending ? 'Preparing installer…' : pending || expired ? 'Download new installer' : 'Download installer'}
+                </button>
+                {(pending || expired) && <button className="button button-secondary" disabled={settings.isFetching} onClick={() => void settings.refetch()}>Check setup status</button>}
+              </div>
+            </>
+          ) : (
+            <button className="button button-primary" onClick={() => setStarting(true)}>Configure Microsoft Entra ID</button>
+          )}
         </div>
       )}
       {provider?.enabled && (

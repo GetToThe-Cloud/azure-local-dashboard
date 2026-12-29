@@ -269,12 +269,19 @@ def test_entra_setup_login_and_disable(
     with TestClient(app, base_url=origin) as admin, TestClient(app, base_url=origin) as external:
         bootstrap_admin(admin)
         admin_headers = {"X-CSRF-Token": admin.cookies["ops_csrf"]}
+        initial = admin.get("/api/admin/entra").json()
+        assert initial["setup_status"] == "not_configured"
+        assert initial["setup_origin"] == origin
         assert admin.post("/api/admin/entra/installer").status_code == 403
         installer = admin.post("/api/admin/entra/installer", headers=admin_headers)
         assert installer.status_code == 200
         installer_config = ast.literal_eval(ast.parse(installer.text).body[-1].value.args[0])
         token = installer_config["ticket"]
         assert token not in str(repository.get(ENTRA_KEY))
+        pending = admin.get("/api/admin/entra").json()
+        assert pending["setup_status"] == "awaiting_installer"
+        assert pending["installer_expires_at"]
+        assert token not in str(pending)
         assert external.post("/api/entra/setup/complete", json=complete).status_code == 403
         installer_headers = {"Authorization": f"Bearer {token}"}
         assert external.post(
@@ -285,6 +292,7 @@ def test_entra_setup_login_and_disable(
                 "/api/entra/setup/complete", json=complete, headers=installer_headers,
             ).status_code == expected_status
         assert external.get("/api/auth/status").json()["entra_available"]
+        assert admin.get("/api/admin/entra").json()["setup_status"] == "enabled"
 
         headers = {"X-CSRF-Token": csrf(external)}
         challenge = external.post("/api/auth/entra/start", headers=headers).json()
@@ -331,6 +339,84 @@ def test_entra_setup_login_and_disable(
         assert admin.delete("/api/admin/entra", headers=admin_headers).status_code == 200
         assert external.get("/api/auth/session").status_code == 401
         assert admin.get("/api/auth/session").status_code == 200
+
+
+def test_entra_invalid_origin_leaves_local_sign_in_available(client: TestClient) -> None:
+    settings = replace(
+        client.app.state.settings, public_origin="http://testserver", entra_tenant_id=str(uuid4()),
+    )
+    app = create_app(settings, client.app.state.repository, client.app.state.monitoring_store)
+    with TestClient(app) as local:
+        bootstrap_admin(local)
+        status = local.get("/api/admin/entra").json()
+        assert status["setup_status"] == "unavailable"
+        assert status["tenant_id"] == settings.entra_tenant_id
+        assert status["setup_origin"] is None
+        assert local.post(
+            "/api/admin/entra/installer", headers={"X-CSRF-Token": local.cookies["ops_csrf"]},
+        ).status_code == 503
+
+
+def test_preferences_and_operational_data_are_account_and_cluster_scoped(
+    client: TestClient,
+) -> None:
+    cluster_id = "/subscriptions/sub/resourcegroups/rg/providers/Microsoft.AzureStackHCI/clusters/a"
+    client.app.state.monitoring_store.summary["clusters"] = [
+        {"id": cluster_id, "name": "Cluster A"},
+    ]
+    assert client.get("/api/preferences").status_code == 401
+    bootstrap_admin(client)
+    headers = {"X-CSRF-Token": client.cookies["ops_csrf"]}
+    preferences = {
+        "revision": None,
+        "favorite_cluster_ids": [cluster_id.upper()],
+        "views": [{"name": "Warning clusters", "params": {"health": "warning", "range": "7d"}}],
+    }
+    assert client.put("/api/preferences", json=preferences).status_code == 403
+    saved = client.put("/api/preferences", json=preferences, headers=headers)
+    assert saved.status_code == 200
+    assert client.get("/api/preferences").json() == saved.json()
+    assert saved.json()["favorites"] == [{"id": cluster_id, "name": "Cluster A"}]
+    assert client.put("/api/preferences", json=preferences, headers=headers).status_code == 409
+
+    viewer = {
+        "email": "viewer@example.test",
+        "display_name": "Viewer",
+        "password": "Correct Horse Battery 77!",
+        "role": "Viewer",
+        "cluster_permissions": [cluster_id],
+    }
+    created = client.post("/api/admin/users", json=viewer, headers=headers)
+    assert created.is_success
+    viewer_id = created.json()["id"]
+    with TestClient(client.app) as external:
+        login = external.post(
+            "/api/auth/login", headers={"X-CSRF-Token": csrf(external)},
+            json={"email": viewer["email"], "password": viewer["password"]},
+        )
+        assert login.status_code == 200
+        assert external.get("/api/preferences").json() == {
+            "revision": None, "favorites": [], "views": [],
+        }
+        viewer_headers = {"X-CSRF-Token": external.cookies["ops_csrf"]}
+        own = external.put("/api/preferences", json=preferences, headers=viewer_headers)
+        assert own.is_success
+        assert own.json()["revision"] != saved.json()["revision"]
+        assert external.get(
+            "/api/cluster/node-failure", params={"cluster_id": cluster_id},
+        ).json() == {"status": "insufficient_data", "scenarios": []}
+        assert client.patch(
+            f"/api/admin/users/{viewer_id}", json={"cluster_permissions": []}, headers=headers,
+        ).is_success
+        assert external.get("/api/preferences").json()["favorites"] == []
+        assert external.put(
+            "/api/preferences",
+            json={**preferences, "revision": own.json()["revision"]},
+            headers=viewer_headers,
+        ).status_code == 422
+        for route in ("vm-top", "vm-changes", "node-failure"):
+            response = external.get(f"/api/cluster/{route}", params={"cluster_id": cluster_id})
+            assert response.status_code == 404
 
 
 def test_cluster_refresh_only_replaces_selected_update_data(
