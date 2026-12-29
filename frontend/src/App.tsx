@@ -47,7 +47,10 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './components/ui/tabs'
 import { api } from './api'
 import type { ApiError } from './api'
+import { NodeFailureScenarios, VmInventoryChanges, VmTopConsumers } from './ClusterAnalysis'
+import { FavoriteClusterButton, PersonalDashboard } from './DashboardPreferences'
 import { EntraSettingsPage, EntraSignInButton } from './Entra'
+import { formatBytes, formatDate, formatNumber } from './formatting'
 import { t } from './i18n'
 import {
   buildMetricHistory,
@@ -605,7 +608,7 @@ function App() {
       })
       return api<{ records: HistoryRecord[] }>(`/api/history?${params.toString()}`)
     },
-    enabled: Boolean(user && clusterId),
+    enabled: Boolean(user && clusterId && (url.searchParams.get('tab') !== 'vms' || virtualMachineId)),
   })
   const eventSeverity = url.searchParams.get('severity') || 'all'
   const eventClusterId = url.pathname === '/events'
@@ -1025,6 +1028,8 @@ function App() {
             ) : selectedCluster ? (
               <ClusterDetail
                 cluster={selectedCluster}
+                favoriteButton={<FavoriteClusterButton key={user.id} userId={user.id} cluster={selectedCluster} />}
+                collectionVersion={collectionVersion}
                 onRefresh={isOperationsAdmin ? () => refreshClusterMutation.mutate(clusterId) : undefined}
                 refreshPending={refreshClusterMutation.isPending}
                 refreshMessage={refreshClusterMutation.variables === clusterId && refreshClusterMutation.isSuccess
@@ -1066,6 +1071,7 @@ function App() {
           ) : isOverviewRoute ? (
             <Dashboard
               data={dashboard}
+              personalPanel={url.pathname === '/' && <PersonalDashboard key={user.id} userId={user.id} url={url} onNavigate={navigate} />}
               loading={dashboardQuery.isLoading}
               filters={filters}
               subscriptions={subscriptions}
@@ -2083,6 +2089,7 @@ export function DetailDrawer({ title, body, onClose }: { title: string; body: st
 
 function Dashboard({
   data,
+  personalPanel,
   events,
   eventsLoading,
   eventsError,
@@ -2112,6 +2119,7 @@ function Dashboard({
   onRefresh,
 }: {
   data: DashboardData
+  personalPanel: ReactNode
   events?: EventsResponse
   eventsLoading: boolean
   eventsError: unknown
@@ -2165,6 +2173,7 @@ function Dashboard({
         </button>
       </div>
 
+      {personalPanel}
       {overview && (
         loading ? (
           <>
@@ -2369,6 +2378,8 @@ export function ClusterTile({
 
 function ClusterDetail({
   cluster,
+  favoriteButton,
+  collectionVersion,
   onRefresh,
   refreshPending,
   refreshMessage,
@@ -2402,6 +2413,8 @@ function ClusterDetail({
   onStoragePoint,
 }: {
   cluster: Cluster
+  favoriteButton: ReactNode
+  collectionVersion: string | null | undefined
   onRefresh?: () => void
   refreshPending: boolean
   refreshMessage?: string
@@ -2519,6 +2532,7 @@ function ClusterDetail({
         <div className="detail-actions">
           <StatusBadge status={cluster.health_status} />
           <ConnectivityBadge cluster={cluster} />
+          {favoriteButton}
           {onRefresh && <button className="button button-secondary" disabled={refreshPending} onClick={onRefresh}>{refreshPending ? 'Refreshing…' : 'Refresh cluster data'}</button>}
           <a className="button button-secondary" href={`https://portal.azure.com/#@/resource/${encodeURIComponent(cluster.id)}`} target="_blank" rel="noreferrer">Open in Azure portal</a>
           <button className="button button-secondary" onClick={exportCsv}>Export report (CSV)</button>
@@ -2612,6 +2626,7 @@ function ClusterDetail({
           <DataFreshness source="Azure Monitor Metrics" timestamp={history.at(-1)?.timestamp ?? cluster.last_collected_at} intervalMinutes={collectionIntervalMinutes} />
         </TabsContent>
         <TabsContent value="nodes">
+          <NodeFailureScenarios clusterId={cluster.id} collectionVersion={collectionVersion} />
           {!hasInsightsSnapshot ? (
             <EmptyState title="Node data unavailable" reason={insightsReason(cluster)} />
           ) : (
@@ -2687,6 +2702,11 @@ function ClusterDetail({
           )}
         </TabsContent>
         <TabsContent value="vms">
+          <VmTopConsumers
+            clusterId={cluster.id} collectionVersion={collectionVersion}
+            onOpenVm={(vmId) => onOpenRoute(`/clusters/${encodeURIComponent(cluster.id)}?tab=vms&vm_id=${encodeURIComponent(vmId)}`)}
+          />
+          <VmInventoryChanges clusterId={cluster.id} collectionVersion={collectionVersion} />
           <div className="inventory-panels">
             {cluster.vm_inventory_status === 'collection_failed' && (
               <div className="warning-banner" role="status">
@@ -4067,27 +4087,8 @@ function formatOptional(value: number | null | undefined) {
   return value === null || value === undefined ? '—' : formatNumber(value)
 }
 
-function formatNumber(value: number) {
-  return new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 }).format(value)
-}
-
 function formatOptionalBytes(value: number | null | undefined) {
   return value === null || value === undefined ? '—' : formatBytes(value)
-}
-
-function formatBytes(value: number) {
-  if (!Number.isFinite(value)) return '—'
-  if (value === 0) return '0 B'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-  const magnitude = Math.abs(value)
-  const index = Math.max(
-    0,
-    Math.min(Math.floor(Math.log(magnitude) / Math.log(1024)), units.length - 1),
-  )
-  const formatted = new Intl.NumberFormat('en-US', {
-    maximumFractionDigits: index === 0 ? 0 : 1,
-  }).format(magnitude / 1024 ** index)
-  return `${value < 0 ? '-' : ''}${formatted} ${units[index]}`
 }
 
 function formatMetric(metric: MetricValue) {
@@ -4096,22 +4097,6 @@ function formatMetric(metric: MetricValue) {
     : metric.unit === 'Bytes'
       ? formatBytes(metric.value)
       : `${new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(metric.value)} ${metric.unit}`
-}
-
-function formatDate(value: string | null) {
-  if (!value) return '—'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return '—'
-  const parts = new Intl.DateTimeFormat('en-GB', {
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      }).formatToParts(date)
-  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? ''
-  return `${part('day')}-${part('month')}-${part('year')} ${part('hour')}:${part('minute')}`
 }
 
 function capitalize(value: string) {
