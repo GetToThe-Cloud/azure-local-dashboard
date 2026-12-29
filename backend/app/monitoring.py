@@ -167,6 +167,32 @@ class BlobMonitoringStore:
             content_settings=ContentSettings(content_type="application/json"),
         )
 
+    def read_vm_inventory_history(self, cluster_id: str) -> dict[str, Any] | None:
+        if self._service is None:
+            raise HistoryUnavailable("VM inventory history storage is not configured")
+        from azure.core.exceptions import ResourceNotFoundError
+
+        cluster_hash = hashlib.sha256(cluster_id.casefold().encode()).hexdigest()[:32]
+        path = f"vm-history/{cluster_hash}.json"
+        try:
+            payload = self._service.get_blob_client(self.summary_container, path).download_blob()
+            return json.loads(payload.readall())
+        except ResourceNotFoundError:
+            return None
+
+    def write_vm_inventory_history(self, cluster_id: str, state: dict[str, Any]) -> None:
+        if self._service is None:
+            raise HistoryUnavailable("VM inventory history storage is not configured")
+        from azure.storage.blob import ContentSettings
+
+        cluster_hash = hashlib.sha256(cluster_id.casefold().encode()).hexdigest()[:32]
+        path = f"vm-history/{cluster_hash}.json"
+        self._service.get_blob_client(self.summary_container, path).upload_blob(
+            json.dumps(state, separators=(",", ":"), allow_nan=False).encode(),
+            overwrite=True,
+            content_settings=ContentSettings(content_type="application/json"),
+        )
+
     def write_metrics(
         self,
         cluster_id: str,

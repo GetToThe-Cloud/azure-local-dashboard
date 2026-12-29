@@ -35,6 +35,7 @@ from app.updates import (
     update_collection_error_code,
     update_collection_failure_status,
 )
+from app.vm_inventory_history import record_vm_inventory
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -214,6 +215,8 @@ def discover_cluster_virtual_machines(
         result = client.resources(request)
         items.extend(result.data)
         if not result.skip_token:
+            if getattr(result, "result_truncated", None) == "true":
+                raise ValueError("VM inventory results were truncated without a continuation token")
             break
         request.options.skip_token = result.skip_token
 
@@ -236,6 +239,8 @@ def discover_cluster_virtual_machines(
                 if isinstance(location_id, str) and isinstance(host_id, str):
                     custom_location_hosts[location_id.rstrip("/").casefold()] = host_id
             if not result.skip_token:
+                if getattr(result, "result_truncated", None) == "true":
+                    raise ValueError("VM custom location results were truncated")
                 break
             location_request.options.skip_token = result.skip_token
 
@@ -650,7 +655,7 @@ def _collect_under_lease(
                 cluster_summary["vm_inventory_checked_at"] = previous_cluster.get(
                     "vm_inventory_checked_at"
                 )
-            else:
+            elif vm_inventory_checked_at is not None:
                 cluster_summary.update(
                     {
                         "virtual_machines": resource["virtual_machines"],
@@ -659,6 +664,21 @@ def _collect_under_lease(
                         "vm_count": len(resource["virtual_machines"]),
                     }
                 )
+                try:
+                    previous_inventory = monitoring_store.read_vm_inventory_history(cluster_id)
+                    inventory = record_vm_inventory(
+                        previous_inventory, resource["virtual_machines"],
+                        parse_datetime(vm_inventory_checked_at),
+                    )
+                    if inventory != previous_inventory:
+                        lease.ensure_owned()
+                        monitoring_store.write_vm_inventory_history(cluster_id, inventory)
+                    cluster_summary["vm_history_status"] = "available"
+                except (AzureError, OSError, RuntimeError, ValueError) as error:
+                    code = error.__class__.__name__
+                    logger.error("VM inventory history failed for cluster %s: %s", cluster_id, code)
+                    cluster_summary["vm_history_status"] = "collection_failed"
+                    failures.append({"cluster_id": cluster_id, "error": f"VmHistory:{code}"})
             clusters.append(cluster_summary)
     finally:
         update_client.close()
