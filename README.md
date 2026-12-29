@@ -2,11 +2,12 @@
 
 A low-cost, read-only operations dashboard for Azure Local clusters. The repository contains a React/TypeScript dashboard, FastAPI service, Azure Resource Graph and Azure Monitor Metrics collector, Azure Table/Blob persistence, Container Apps infrastructure, and GitHub Actions workflows.
 
-> **Implementation status:** this is the 0.7.0 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
+> **Implementation status:** this is the 0.9.0 codebase, not the full feature set in the original product brief. The implemented boundaries and Azure validation still required are listed below. Unknown telemetry is shown as unavailable; production views never synthesize monitoring data.
 
 ## What works today
 
 - Local accounts with Argon2id password hashes, eight-hour HTTP-only sessions, CSRF tokens, IP request limiting, account lockout, administrator-issued one-time password-reset tokens, and audit records.
+- Optional Microsoft Entra ID sign-in with a setup wizard, Entra role groups, and local administrator recovery. See [Entra setup](DEPLOYMENT.md#optional-microsoft-entra-id-sign-in).
 - Four roles and case-insensitive ARM cluster-resource-ID grants enforced in the API, including dashboard aggregates and historical queries.
 - Atomic one-time administrator bootstrap. Azure Table Storage uses ETag conditional updates and an entity-group transaction for the bootstrap marker and initial account.
 - Azure Resource Graph discovery of `Microsoft.AzureStackHCI/clusters` in configured subscriptions.
@@ -25,10 +26,13 @@ A low-cost, read-only operations dashboard for Azure Local clusters. The reposit
 - Overview health severity uses current Insights critical/warning counts; the daily chart separately counts Log Analytics events in UTC and does not represent historical active health. Counts across workspaces can overlap if the same events are ingested into multiple workspaces.
 - **Errors & warnings** and each cluster's **Events** tab also show Azure Monitor alert instances independently of Log Analytics. Select the same time range and condition as in the Azure portal to compare results. The default condition is **Fired**, with all severities included.
 - English-language, dark-default responsive dashboard with a persistent light/dark switch, URL-backed filters and time range, search, six API-backed KPIs, cluster tiles, freshness indicators, and accessible loading/empty/error states.
+- The overview includes account-specific favorite clusters and named saved views. Open a cluster to add it to favorites; saved views are applied only when selected.
 - A notification bell lists current Insights critical/warning counts and available cluster updates for the accessible clusters in the current view. Its badge counts notification entries, not unread messages; links open the cluster's Events or Updates tab.
 - CPU charts never substitute a memory metric when CPU history is missing. Metric charts show the selected metric and Azure unit. Memory-capacity collection prefers averages; historical summed capacity samples are excluded rather than interpreted as assigned bytes.
 - Cluster detail pages with URL-backed tabs, supported Azure Monitor metric history, Azure Local VM inventory, and optional node, volume, and aggregate VM-state snapshots from Insights.
 - Cluster memory and selectable metric-history charts, expandable per-node memory trends, and VM detail pages with reported CPU, memory, image, OS, and VM metric history.
+- On a cluster's **VMs** tab, see top consumers based on the last 24 hours of comparable telemetry and up to 30 days of inventory changes since collection began. Disk I/O is unavailable unless a reading can be attributed to an individual VM.
+- On **Nodes**, estimate the CPU and memory margin if any one node goes offline, using recent aligned metrics and current Insights capacity. This estimate does not predict failover success.
 - Platform Admin user/audit views and Operations Admin collector/monitoring-settings views; documentation navigation renders repository Markdown.
 - Per-VM power and health states remain unavailable unless a supported source reports them; the dashboard does not infer them from provisioning state.
 - Scale-to-zero Container App, scheduled Container Apps Job, managed identity, storage lifecycle policy, Docker build, Bicep, deployment script, CI scanning, and OIDC deployment workflow.
@@ -55,7 +59,6 @@ These features are **not implemented yet** and must not be interpreted as collec
 - Subscription/workspace/cluster selection, collection-interval settings, and historical backfill. Log Analytics workspace IDs and subscription IDs must currently be provided during deployment; the app does not enable Insights, install agents, or create DCRs.
 - Full cluster-configuration screens. User management and audit screens are Platform Admin-only; collector status and storage-threshold settings are available to Operations Admin. Backend authorization remains the enforcement boundary.
 - Password-reset email delivery. A Platform Admin issues a short-lived reset token and must share it through a verified secure channel.
-- Microsoft Entra ID authentication/account linking. A provider interface is present, but only local password authentication is implemented.
 - Private endpoints/VNet integration, Key Vault integration, rollback beyond the updater's best-effort restoration of previous container templates, and real-Azure integration tests.
 
 The Azure Local metrics integration is deliberately capability-driven: it intersects the official documented metric catalog with each resource's live metric definitions and keeps dimension-specific time series separate. Insights snapshots and the event-history API are optional and require configured, accessible Log Analytics workspaces. Event queries use exact cluster ARM resource IDs and enforce cluster permissions in the backend; results follow the workspace's retention and ingestion delay. Update visibility uses read-only Azure Local ARM update-summary, update-package, and update-run APIs; the app never invokes update scans or execution. Without recent Insights data, health remains `unknown`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the sources and remaining gaps.

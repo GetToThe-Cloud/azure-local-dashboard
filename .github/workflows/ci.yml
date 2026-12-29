@@ -163,21 +163,25 @@ jobs:
                 if resource.get("properties", {}).get("roleDefinitionId")
                 == "[variables('containerAppUpdateRoleDefinitionId')]"
             ]
-            expected_start_scope = "[resourceId('Microsoft.App/jobs', variables('updateJobName'))]"
-            expected_update_scopes = {
-                "[resourceId('Microsoft.App/containerApps', parameters('appName'))]",
+            expected_start_scopes = {
                 "[resourceId('Microsoft.App/jobs', variables('collectorJobName'))]",
-                expected_start_scope,
+                "[resourceId('Microsoft.App/jobs', variables('updateJobName'))]",
+            }
+            expected_update_scopes = {
+                *expected_start_scopes,
+                "[resourceId('Microsoft.App/containerApps', parameters('appName'))]",
             }
             if (
-                len(start_assignments) != 1
-                or start_assignments[0].get("scope") != expected_start_scope
-                or len(update_assignments) != 3
+                len(start_assignments) != len(expected_start_scopes)
+                or {resource.get("scope") for resource in start_assignments} != expected_start_scopes
+            ):
+                raise SystemExit("Job starter assignments must be limited to the collector and updater jobs.")
+            if (
+                len(update_assignments) != len(expected_update_scopes)
                 or {resource.get("scope") for resource in update_assignments} != expected_update_scopes
             ):
                 raise SystemExit(
-                    "Updater role assignments must remain limited to the updater job and "
-                    "the three dashboard Container Apps resources."
+                    "Image updater assignments must be limited to the dashboard app and its two jobs."
                 )
             invalid_dependencies = [
                 dependency

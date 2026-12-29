@@ -45,6 +45,12 @@ import {
   YAxis,
 } from 'recharts'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './components/ui/tabs'
+import { api } from './api'
+import type { ApiError } from './api'
+import { NodeFailureScenarios, VmInventoryChanges, VmTopConsumers } from './ClusterAnalysis'
+import { FavoriteClusterButton, PersonalDashboard } from './DashboardPreferences'
+import { EntraSettingsPage, EntraSignInButton } from './Entra'
+import { formatBytes, formatDate, formatNumber } from './formatting'
 import { t } from './i18n'
 import {
   buildMetricHistory,
@@ -64,6 +70,7 @@ type User = {
   display_name: string
   role: Role
   cluster_permissions: string[]
+  identity_provider?: 'entra'
 }
 
 type MetricValue = {
@@ -317,8 +324,6 @@ type StorageHistory = {
   reason: string | null
 }
 
-type ApiError = Error & { status?: number; correlationId?: string }
-
 type VersionInfo = {
   version: string
   commit: string
@@ -327,6 +332,7 @@ type VersionInfo = {
 
 type CollectorStatus = {
   generated_at: string | null
+  manual_collection_available: boolean
   last_successful_collection: string | null
   update_collection_interval_hours: number
   collection_failures: { cluster_id: string; error: string }[]
@@ -445,37 +451,6 @@ function useCurrentTime() {
   )
 }
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers)
-  if (init?.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json')
-  }
-  const csrf = document.cookie
-    .split('; ')
-    .find((cookie) => cookie.startsWith('ops_csrf=') || cookie.startsWith('__Host-ops_csrf='))
-    ?.split('=')
-    .slice(1)
-    .join('=')
-  if (csrf && init?.method && init.method !== 'GET') {
-    headers.set('X-CSRF-Token', decodeURIComponent(csrf))
-  }
-  const response = await fetch(path, {
-    ...init,
-    headers,
-    credentials: 'same-origin',
-  })
-  const payload = (await response.json().catch(() => ({}))) as {
-    detail?: string
-  } & T
-  if (!response.ok) {
-    const error = new Error(payload.detail || `Request failed (${response.status})`) as ApiError
-    error.status = response.status
-    error.correlationId = response.headers.get('x-correlation-id') || undefined
-    throw error
-  }
-  return payload
-}
-
 const TIME_RANGES = [
   { value: '1h', label: '1h', milliseconds: 60 * 60 * 1000 },
   { value: '24h', label: '24h', milliseconds: 24 * 60 * 60 * 1000 },
@@ -491,6 +466,7 @@ function App() {
   const queryClient = useQueryClient()
   const [user, setUser] = useState<User | null>(null)
   const [bootstrapAvailable, setBootstrapAvailable] = useState(false)
+  const [entraAvailable, setEntraAvailable] = useState(false)
   const [loading, setLoading] = useState(true)
   const [authError, setAuthError] = useState('')
   const [searchValue, setSearchValue] = useState('')
@@ -543,6 +519,7 @@ function App() {
   }
   const searchTerm = url.searchParams.get('search') || ''
   const isPlatformAdmin = user?.role === 'Platform Admin'
+  const canManageEntra = isPlatformAdmin && user?.identity_provider !== 'entra'
   const isOperationsAdmin = user?.role === 'Operations Admin' || isPlatformAdmin
   const clusterId = url.pathname.startsWith('/clusters/')
     ? decodeURIComponent(url.pathname.slice('/clusters/'.length))
@@ -553,8 +530,9 @@ function App() {
   const refreshSession = useCallback(async () => {
     try {
       await api('/api/auth/csrf')
-      const state = await api<{ bootstrap_available: boolean }>('/api/auth/status')
+      const state = await api<{ bootstrap_available: boolean; entra_available?: boolean }>('/api/auth/status')
       setBootstrapAvailable(state.bootstrap_available)
+      setEntraAvailable(Boolean(state.entra_available))
       try {
         const session = await api<{ user: User }>('/api/auth/session')
         setUser(session.user)
@@ -630,7 +608,7 @@ function App() {
       })
       return api<{ records: HistoryRecord[] }>(`/api/history?${params.toString()}`)
     },
-    enabled: Boolean(user && clusterId),
+    enabled: Boolean(user && clusterId && (url.searchParams.get('tab') !== 'vms' || virtualMachineId)),
   })
   const eventSeverity = url.searchParams.get('severity') || 'all'
   const eventClusterId = url.pathname === '/events'
@@ -681,6 +659,23 @@ function App() {
     queryFn: () => api<CollectorStatus>('/api/admin/collector'),
     enabled: Boolean(user && isOperationsAdmin),
     refetchInterval: 60_000,
+  })
+  const startCollectorMutation = useMutation({
+    mutationFn: () => api('/api/admin/collector/start', { method: 'POST' }),
+  })
+  const refreshClusterMutation = useMutation({
+    mutationFn: (id: string) => api(`/api/cluster/refresh?cluster_id=${encodeURIComponent(id)}`, { method: 'POST' }),
+    onSettled: async (_, error, id) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['cluster', id] }),
+        queryClient.invalidateQueries({ queryKey: ['events', id] }),
+        queryClient.invalidateQueries({ queryKey: ['monitor-alerts', id] }),
+        ...(!error ? [
+          queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
+          queryClient.invalidateQueries({ queryKey: ['collector-status'] }),
+        ] : []),
+      ])
+    },
   })
   const applicationUpdateQuery = useQuery({
     queryKey: ['application-update'],
@@ -778,6 +773,7 @@ function App() {
       setUser(null)
       queryClient.clear()
       navigate('/')
+      void refreshSession()
     }
   }
 
@@ -815,6 +811,7 @@ function App() {
     return (
       <AuthScreen
         bootstrapAvailable={bootstrapAvailable}
+        entraAvailable={entraAvailable}
         onLogin={handleLogin}
         onBootstrap={handleBootstrap}
         error={authError}
@@ -866,6 +863,7 @@ function App() {
             <section className="nav-section">
               <h2>{t('administration')}</h2>
               {isPlatformAdmin && <NavItem href="/admin/users" active={url.pathname === '/admin/users'} icon={<Users size={16} />} label="Users" onNavigate={navigate} />}
+              {canManageEntra && <NavItem href="/admin/entra" active={url.pathname === '/admin/entra'} icon={<Settings size={16} />} label="Microsoft Entra ID" onNavigate={navigate} />}
               {isPlatformAdmin && <NavItem href="/admin/audit" active={url.pathname === '/admin/audit'} icon={<FileClock size={16} />} label="Audit log" onNavigate={navigate} />}
               <NavItem href="/collector" active={url.pathname === '/collector'} icon={<Settings size={16} />} label="Collector" onNavigate={navigate} />
             </section>
@@ -1030,6 +1028,13 @@ function App() {
             ) : selectedCluster ? (
               <ClusterDetail
                 cluster={selectedCluster}
+                favoriteButton={<FavoriteClusterButton key={user.id} userId={user.id} cluster={selectedCluster} />}
+                collectionVersion={collectionVersion}
+                onRefresh={isOperationsAdmin ? () => refreshClusterMutation.mutate(clusterId) : undefined}
+                refreshPending={refreshClusterMutation.isPending}
+                refreshMessage={refreshClusterMutation.variables === clusterId && refreshClusterMutation.isSuccess
+                  ? 'Version and update data refreshed.' : undefined}
+                refreshError={refreshClusterMutation.variables === clusterId ? refreshClusterMutation.error : undefined}
                 alertsPanel={alertsPanel}
                 storageThresholds={dashboard.storage_thresholds}
                 history={historyQuery.data?.records ?? []}
@@ -1066,6 +1071,7 @@ function App() {
           ) : isOverviewRoute ? (
             <Dashboard
               data={dashboard}
+              personalPanel={url.pathname === '/' && <PersonalDashboard key={user.id} userId={user.id} url={url} onNavigate={navigate} />}
               loading={dashboardQuery.isLoading}
               filters={filters}
               subscriptions={subscriptions}
@@ -1099,6 +1105,10 @@ function App() {
               ? <CollectorPage
                   query={collectorQuery}
                   onRetry={() => void collectorQuery.refetch()}
+                  onStartCollector={() => startCollectorMutation.mutate()}
+                  startingCollector={startCollectorMutation.isPending}
+                  collectorStartMessage={startCollectorMutation.isSuccess ? 'Collection requested. The status will update when results are available.' : undefined}
+                  collectorStartError={startCollectorMutation.error}
                   interval={dashboard.collection_interval_minutes}
                   settingsQuery={monitoringSettingsQuery}
                   onSettingsRetry={() => void monitoringSettingsQuery.refetch()}
@@ -1120,6 +1130,10 @@ function App() {
                   onCreateUser={handleCreateUser}
                 />
               : <EmptyState title={t('noPermission')} reason="This page requires the Platform Admin role." />
+          ) : url.pathname === '/admin/entra' ? (
+            canManageEntra
+              ? <EntraSettingsPage clusters={dashboard.clusters} />
+              : <EmptyState title={t('noPermission')} reason="This page requires a local Platform Admin." />
           ) : url.pathname === '/admin/audit' ? (
             isPlatformAdmin
               ? <AuditPage query={auditQuery} onRetry={() => void auditQuery.refetch()} onOpenDetail={(record) => setSelectedDetail({ title: record.action, body: JSON.stringify(record, null, 2) })} />
@@ -1919,7 +1933,7 @@ function MonitorAlertsPanel({ clusterId, start, end }: { clusterId: string; star
   const params = new URLSearchParams({ start: start.toISOString(), end: end.toISOString(), condition, severity })
   if (clusterId) params.set('cluster_id', clusterId)
   const query = useQuery({
-    queryKey: ['monitor-alerts', params.toString()],
+    queryKey: ['monitor-alerts', clusterId, params.toString()],
     queryFn: () => api<{ status: string; alerts: MonitorAlert[]; truncated: boolean }>(`/api/alerts?${params}`),
     refetchInterval: 5 * 60 * 1000,
   })
@@ -2075,6 +2089,7 @@ export function DetailDrawer({ title, body, onClose }: { title: string; body: st
 
 function Dashboard({
   data,
+  personalPanel,
   events,
   eventsLoading,
   eventsError,
@@ -2104,6 +2119,7 @@ function Dashboard({
   onRefresh,
 }: {
   data: DashboardData
+  personalPanel: ReactNode
   events?: EventsResponse
   eventsLoading: boolean
   eventsError: unknown
@@ -2157,6 +2173,7 @@ function Dashboard({
         </button>
       </div>
 
+      {personalPanel}
       {overview && (
         loading ? (
           <>
@@ -2338,7 +2355,9 @@ export function ClusterTile({
           collectionError={cluster.update_collection_error}
           onClick={() => onOpenRoute(`${path}?tab=updates`)}
         />
-        <span className="uptime-value" title="Not collected yet">Uptime —</span>
+        <span className="uptime-value" title="Average uptime of nodes reporting through Azure Local Insights">
+          Avg. uptime {formatUptime(clusterUptime(cluster))}
+        </span>
       </div>
       <button
         className="text-button last-update-link"
@@ -2359,6 +2378,12 @@ export function ClusterTile({
 
 function ClusterDetail({
   cluster,
+  favoriteButton,
+  collectionVersion,
+  onRefresh,
+  refreshPending,
+  refreshMessage,
+  refreshError,
   alertsPanel,
   storageThresholds,
   history,
@@ -2388,6 +2413,12 @@ function ClusterDetail({
   onStoragePoint,
 }: {
   cluster: Cluster
+  favoriteButton: ReactNode
+  collectionVersion: string | null | undefined
+  onRefresh?: () => void
+  refreshPending: boolean
+  refreshMessage?: string
+  refreshError: unknown
   alertsPanel: ReactNode
   storageThresholds: StorageThresholds
   history: HistoryRecord[]
@@ -2501,12 +2532,15 @@ function ClusterDetail({
         <div className="detail-actions">
           <StatusBadge status={cluster.health_status} />
           <ConnectivityBadge cluster={cluster} />
+          {favoriteButton}
+          {onRefresh && <button className="button button-secondary" disabled={refreshPending} onClick={onRefresh}>{refreshPending ? 'Refreshing…' : 'Refresh cluster data'}</button>}
           <a className="button button-secondary" href={`https://portal.azure.com/#@/resource/${encodeURIComponent(cluster.id)}`} target="_blank" rel="noreferrer">Open in Azure portal</a>
           <button className="button button-secondary" onClick={exportCsv}>Export report (CSV)</button>
           <button className="button button-secondary" onClick={() => window.print()}>Save as PDF</button>
         </div>
       </div>
 
+      {refreshError ? <p role="alert">{errorReason(refreshError)}</p> : refreshMessage && <p role="status">{refreshMessage}</p>}
       <div className={`update-banner update-${updateBannerTone}`}>
         <CircleHelp size={18} />
         <div>
@@ -2528,6 +2562,7 @@ function ClusterDetail({
         <TabsContent value="overview">
           <div className="detail-grid">
             <DetailCard icon={<Activity size={17} />} label="Status" value={capitalize(cluster.health_status)} note={hasInsightsSnapshot ? 'Reported by Azure Local Insights.' : 'Status is not inferred from resource presence alone.'} />
+            <DetailCard icon={<Clock3 size={17} />} label="Average node uptime" value={formatUptime(clusterUptime(cluster))} note="Based on nodes reporting uptime through Azure Local Insights." />
             <DetailCard
               icon={<Network size={17} />}
               label="Azure connectivity"
@@ -2591,6 +2626,7 @@ function ClusterDetail({
           <DataFreshness source="Azure Monitor Metrics" timestamp={history.at(-1)?.timestamp ?? cluster.last_collected_at} intervalMinutes={collectionIntervalMinutes} />
         </TabsContent>
         <TabsContent value="nodes">
+          <NodeFailureScenarios clusterId={cluster.id} collectionVersion={collectionVersion} />
           {!hasInsightsSnapshot ? (
             <EmptyState title="Node data unavailable" reason={insightsReason(cluster)} />
           ) : (
@@ -2666,6 +2702,11 @@ function ClusterDetail({
           )}
         </TabsContent>
         <TabsContent value="vms">
+          <VmTopConsumers
+            clusterId={cluster.id} collectionVersion={collectionVersion}
+            onOpenVm={(vmId) => onOpenRoute(`/clusters/${encodeURIComponent(cluster.id)}?tab=vms&vm_id=${encodeURIComponent(vmId)}`)}
+          />
+          <VmInventoryChanges clusterId={cluster.id} collectionVersion={collectionVersion} />
           <div className="inventory-panels">
             {cluster.vm_inventory_status === 'collection_failed' && (
               <div className="warning-banner" role="status">
@@ -2844,6 +2885,10 @@ type QueryState<T> = {
 function CollectorPage({
   query,
   onRetry,
+  onStartCollector,
+  startingCollector,
+  collectorStartMessage,
+  collectorStartError,
   interval,
   settingsQuery,
   onSettingsRetry,
@@ -2857,6 +2902,10 @@ function CollectorPage({
 }: {
   query: QueryState<CollectorStatus>
   onRetry: () => void
+  onStartCollector: () => void
+  startingCollector: boolean
+  collectorStartMessage?: string
+  collectorStartError: unknown
   interval: number
   settingsQuery: QueryState<MonitoringSettings>
   onSettingsRetry: () => void
@@ -2870,7 +2919,14 @@ function CollectorPage({
 }) {
   return (
     <section className="page-section">
-      <div className="page-heading"><div><div className="eyebrow">ADMINISTRATION</div><h1>Collector status</h1><p className="page-subtitle">Status from the protected collector API.</p></div><button className="button button-secondary" onClick={onRetry}>{t('retry')}</button></div>
+      <div className="page-heading"><div><div className="eyebrow">ADMINISTRATION</div><h1>Collector status</h1><p className="page-subtitle">Status from the protected collector API.</p></div>
+        <button className="button button-secondary" onClick={onRetry}>Refresh status</button>
+        {query.data?.manual_collection_available && (
+          <button className="button button-secondary" disabled={startingCollector} onClick={onStartCollector}>{startingCollector ? 'Requesting…' : 'Run collector now'}</button>
+        )}
+      </div>
+      {isPlatformAdmin && query.data && !query.data.manual_collection_available && <p>Manual collection is not configured for this deployment.</p>}
+      {collectorStartError ? <p role="alert">{errorReason(collectorStartError)}</p> : collectorStartMessage && <p role="status">{collectorStartMessage}</p>}
       {query.isError ? <ErrorState error={query.error} onRetry={onRetry} /> : query.isLoading ? <DetailSkeleton /> : query.data ? (
         <div className="detail-grid">
           <DetailCard icon={<Clock3 size={17} />} label="Last successful collection" value={formatDate(query.data.last_successful_collection)} note="Source: /api/admin/collector." />
@@ -3809,11 +3865,13 @@ function ConnectivityBadge({ cluster }: { cluster: Cluster }) {
 
 function AuthScreen({
   bootstrapAvailable,
+  entraAvailable,
   onLogin,
   onBootstrap,
   error,
 }: {
   bootstrapAvailable: boolean
+  entraAvailable: boolean
   onLogin: (email: string, password: string) => Promise<void>
   onBootstrap: (email: string, displayName: string, password: string, token: string) => Promise<void>
   error: string
@@ -3876,6 +3934,9 @@ function AuthScreen({
             {busy ? 'Please wait…' : bootstrapAvailable ? 'Create administrator' : 'Sign in'}
           </button>
         </form>
+        {entraAvailable && !bootstrapAvailable && (
+          <EntraSignInButton busy={busy} onBusyChange={setBusy} onError={setFormError} />
+        )}
         <div className="auth-security"><span className="security-dot" /> Secured with HTTP-only sessions</div>
       </div>
       <p className="auth-footer">Azure Local Operations Monitor · Authorized access only</p>
@@ -3917,11 +3978,20 @@ function formatMetricHistoryValue(value: number, unit: string) {
     : formatNumber(value)
 }
 
+function clusterUptime(cluster: Cluster) {
+  const uptimes = (cluster.nodes ?? []).flatMap(({ uptime_seconds }) =>
+    typeof uptime_seconds === 'number' && Number.isFinite(uptime_seconds) && uptime_seconds >= 0
+      ? [uptime_seconds] : [],
+  )
+  return uptimes.length ? uptimes.reduce((sum, seconds) => sum + seconds, 0) / uptimes.length : null
+}
+
 function formatUptime(value: number | null) {
   if (value === null) return '—'
   const days = Math.floor(value / 86400)
   const hours = Math.floor((value % 86400) / 3600)
-  return days ? `${days}d ${hours}h` : `${hours}h`
+  const minutes = Math.floor((value % 3600) / 60)
+  return days ? `${days}d ${hours}h` : hours ? `${hours}h` : `${minutes}m`
 }
 
 function snapshotTimestampLabel(value: string | undefined, intervalMinutes: number) {
@@ -4017,27 +4087,8 @@ function formatOptional(value: number | null | undefined) {
   return value === null || value === undefined ? '—' : formatNumber(value)
 }
 
-function formatNumber(value: number) {
-  return new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 }).format(value)
-}
-
 function formatOptionalBytes(value: number | null | undefined) {
   return value === null || value === undefined ? '—' : formatBytes(value)
-}
-
-function formatBytes(value: number) {
-  if (!Number.isFinite(value)) return '—'
-  if (value === 0) return '0 B'
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-  const magnitude = Math.abs(value)
-  const index = Math.max(
-    0,
-    Math.min(Math.floor(Math.log(magnitude) / Math.log(1024)), units.length - 1),
-  )
-  const formatted = new Intl.NumberFormat('en-US', {
-    maximumFractionDigits: index === 0 ? 0 : 1,
-  }).format(magnitude / 1024 ** index)
-  return `${value < 0 ? '-' : ''}${formatted} ${units[index]}`
 }
 
 function formatMetric(metric: MetricValue) {
@@ -4046,22 +4097,6 @@ function formatMetric(metric: MetricValue) {
     : metric.unit === 'Bytes'
       ? formatBytes(metric.value)
       : `${new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(metric.value)} ${metric.unit}`
-}
-
-function formatDate(value: string | null) {
-  if (!value) return '—'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return '—'
-  const parts = new Intl.DateTimeFormat('en-GB', {
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      }).formatToParts(date)
-  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? ''
-  return `${part('day')}-${part('month')}-${part('year')} ${part('hour')}:${part('minute')}`
 }
 
 function capitalize(value: string) {
