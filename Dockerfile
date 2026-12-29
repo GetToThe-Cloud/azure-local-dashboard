@@ -18,7 +18,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     STATIC_DIR=/app/static
 WORKDIR /app/backend
 COPY backend/requirements.lock ./requirements.lock
-RUN python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements.lock
+RUN python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements.lock \
+    && python -m pip uninstall -y setuptools \
+    && python -m pip check
 COPY backend/app ./app
 COPY --from=frontend /src/frontend/dist /app/static
 RUN groupadd --system --gid 10001 app \
