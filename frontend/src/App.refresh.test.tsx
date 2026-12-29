@@ -18,6 +18,11 @@ describe('collector refresh', () => {
     let clusterCount = 1
     let versionUnavailable = false
     const requests: string[] = []
+    let preferences = {
+      revision: null as string | null,
+      favorites: [] as { id: string; name: string }[],
+      views: [] as { name: string; params: Record<string, string> }[],
+    }
     const dashboard = () => ({
       generated_at: version,
       last_successful_collection: version,
@@ -42,7 +47,7 @@ describe('collector refresh', () => {
       active_warnings: null,
       updates_available: null,
       average_uptime_seconds: null,
-      clusters: [],
+      clusters: [cluster],
     })
     const cluster = {
       id: 'cluster-a', name: 'Cluster A', subscription_id: null, resource_group: null,
@@ -67,7 +72,7 @@ describe('collector refresh', () => {
         image_name: 'ubuntu', os_type: 'Linux', data_disk_count: 1,
       }],
     }
-    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
       const url = new URL(input, window.location.origin)
       requests.push(url.pathname + url.search)
       let payload: unknown
@@ -85,6 +90,33 @@ describe('collector refresh', () => {
           break
         case '/api/dashboard': payload = dashboard(); break
         case '/api/cluster': payload = cluster; break
+        case '/api/preferences':
+          if (init?.method === 'PUT' && typeof init.body === 'string') {
+            const update = JSON.parse(init.body)
+            preferences = {
+              revision: 'after-save',
+              favorites: update.favorite_cluster_ids.includes(cluster.id) ? [{ id: cluster.id, name: cluster.name }] : [],
+              views: update.views,
+            }
+          }
+          payload = preferences
+          break
+        case '/api/cluster/node-failure': payload = { status: 'insufficient_data', scenarios: [] }; break
+        case '/api/cluster/vm-top':
+          payload = {
+            inventory_status: 'available', start: '2026-12-09T12:00:00Z', end: version,
+            cpu: [{ vm_id: cluster.virtual_machines[0].id, name: 'vm-host-02', average: 23, samples: 5 }],
+            memory: [], disk: [],
+          }
+          break
+        case '/api/cluster/vm-changes':
+          payload = {
+            started_at: version, checked_at: version, stale: false, truncated: false,
+            changes: [{
+              vm_id: 'old-vm', name: 'Retired VM', kind: 'not_seen', observed_at: version,
+            }],
+          }
+          break
         case '/api/history': payload = { records: [
           {
             timestamp: version, cluster_id: 'cluster-a', metric_name: 'Percentage Memory',
@@ -130,7 +162,13 @@ describe('collector refresh', () => {
 
     await advance(500)
     expect(screen.getByRole('heading', { name: 'Overview' })).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Saved view name' }), { target: { value: 'Last hour' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save current view' }))
+    await advance(100)
+    expect(preferences.views).toEqual([{ name: 'Last hour', params: { range: '1h' } }])
+    expect(screen.getByRole('button', { name: 'Last hour' })).toBeInTheDocument()
     expect(screen.getByLabelText('Fleet KPIs').querySelector('.kpi-card')).toHaveTextContent('Clusters1')
+    expect(screen.getByText('Avg. uptime 1h')).toBeInTheDocument()
     const dashboardCalls = calls('/api/dashboard').length
     const eventsCalls = calls('/api/events').length
     const storageCalls = calls('/api/storage/history').length
@@ -198,12 +236,18 @@ describe('collector refresh', () => {
     await advance(500)
     const latestMetricPanel = screen.getByText('Latest metric readings (snapshot only)').closest('details')
     expect(latestMetricPanel).not.toHaveAttribute('open')
+    expect(screen.getByText('Average node uptime').closest('article')).toHaveTextContent('1h')
+    fireEvent.click(screen.getByRole('button', { name: 'Add to favorites' }))
+    await advance(100)
+    expect(screen.getByRole('button', { name: 'Remove favorite' })).toHaveAttribute('aria-pressed', 'true')
+    expect(preferences.favorites).toEqual([{ id: cluster.id, name: cluster.name }])
 
     await act(async () => {
       window.history.pushState(null, '', '/clusters/cluster-a?tab=nodes&range=custom&start=2026-12-01&end=2026-12-02')
       window.dispatchEvent(new PopStateEvent('popstate'))
     })
     await advance(500)
+    expect(screen.getByText(/Insufficient data: this estimate needs/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Expand node AZL-N02' }))
     expect(screen.getByRole('heading', { name: 'AZL-N02 memory history' })).toBeInTheDocument()
 
@@ -212,6 +256,8 @@ describe('collector refresh', () => {
       window.dispatchEvent(new PopStateEvent('popstate'))
     })
     await advance(500)
+    expect(screen.getByRole('button', { name: 'vm-host-02' }).closest('tr')).toHaveTextContent('23%')
+    expect(screen.getByText('Retired VM').closest('tr')).toHaveTextContent('No longer seen')
     expect(screen.getByText(/Snapshotting is a temporary VM state/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Snapshotting/ }))
     expect(screen.getByText(/existing snapshots are not listed/)).toBeInTheDocument()
