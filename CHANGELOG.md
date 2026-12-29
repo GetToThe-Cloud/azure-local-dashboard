@@ -4,6 +4,30 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-28
+
+### Added
+
+- Save favorite clusters and named dashboard views per account.
+- Rank VM resource usage, show recent VM inventory changes and estimate remaining CPU and memory capacity after a node outage.
+
+### Fixed
+
+- Make Entra configuration discoverable and show actionable deployment prerequisites and installer status.
+
+## [0.8.0] - 2026-12-15
+
+### Added
+
+- Add optional Microsoft Entra ID sign-in and a setup wizard that provisions the app registration, enterprise application, and role groups through an authorized installer. Local administrator sign-in remains available.
+- Let Platform Admins request an extra collector run and authorized admins refresh Azure Local version and update data for one cluster without installing updates.
+
+### Fixed
+
+- Show average reported node uptime on cluster cards and detail pages instead of a placeholder when Insights reports uptime.
+
+Existing deployments need the updated infrastructure template to enable manual collector runs and Entra setup.
+
 ## [0.7.0] - 2026-12-14
 
 ### Security
