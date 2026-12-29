@@ -67,7 +67,7 @@ The dashboard identity is not granted Microsoft Graph directory permissions. No 
 
 ## Container image and configuration
 
-The root `Dockerfile` builds the Vite frontend and installs the FastAPI backend in a Python 3.12 slim image. The runtime user is non-root and serves the compiled UI and `/api` from the same origin. Container App settings include:
+The root `Dockerfile` builds the Vite frontend and installs the FastAPI backend in a Python 3.15 slim image. The runtime user is non-root and serves the compiled UI and `/api` from the same origin. Container App settings include:
 
 - The release version is sourced from `frontend/package.json`; the deployment workflow uses it for the image tag and `APP_VERSION`. Keep it aligned with `frontend/package-lock.json` and `backend/pyproject.toml`; the backend and Bicep defaults provide the same version for local and infrastructure-only deployments.
 - `APP_ENV=production`, `APP_VERSION`, `GIT_SHA`, and `BUILD_TIMESTAMP`.
